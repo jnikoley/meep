@@ -655,6 +655,157 @@ bool gyrotropic_susceptibility::internal_layout(std::vector<InternalArrayLayout>
   return true;
 }
 
+/* ---- gyrotropic_field_susceptibility ------------------------------------- */
+
+gyrotropic_field_susceptibility::gyrotropic_field_susceptibility(realnum omega_0,
+                                                                 gyrotropy_model model)
+    : gyrotropic_susceptibility(vec(0.0, 0.0, 0.0), omega_0, 0.0, 0.0, model) {
+  if (model != GYROTROPIC_DRUDE && model != GYROTROPIC_LORENTZIAN)
+    meep::abort("gyrotropic_field_susceptibility supports the Drude and Lorentzian models only\n");
+  FOR_COMPONENTS(c) for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k) coef[c][k] = NULL;
+}
+
+gyrotropic_field_susceptibility::gyrotropic_field_susceptibility(
+    const gyrotropic_field_susceptibility &s)
+    : gyrotropic_susceptibility(s) {
+  FOR_COMPONENTS(c) for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k) coef[c][k] = NULL;
+  try {
+    FOR_COMPONENTS(c) for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k) if (s.coef[c][k]) {
+        coef[c][k] = new realnum[ntot];
+        memcpy(coef[c][k], s.coef[c][k], ntot * sizeof(realnum));
+      }
+  }
+  catch (...) {
+    FOR_COMPONENTS(c) for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k) {
+      delete[] coef[c][k];
+      coef[c][k] = NULL;
+    }
+    throw;
+  }
+}
+
+gyrotropic_field_susceptibility::~gyrotropic_field_susceptibility() {
+  FOR_COMPONENTS(c) for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k) delete[] coef[c][k];
+}
+
+void gyrotropic_field_susceptibility::clear_rows(component c) {
+  FOR_DIRECTIONS(d) {
+    delete[] sigma[c][d];
+    sigma[c][d] = NULL;
+    trivial_sigma[c][d] = true;
+  }
+  for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k) {
+    delete[] coef[c][k];
+    coef[c][k] = NULL;
+  }
+}
+
+void gyrotropic_field_susceptibility::clear_rows() { FOR_COMPONENTS(c) clear_rows(c); }
+
+/* Per-point version of gyrotropic_susceptibility::update_P (Drude/Lorentzian).
+   In the local frame (d0, d1, d2) of the component being updated, a cyclic
+   permutation of (X, Y, Z), with q the bias in that frame:
+
+     M P+ = r,   M = S - pi dt g,   S = I + pi dt Gamma,   (g v) = v x q
+     r = diag P - P- + pi dt Gamma P- - pi dt g P- + (2 pi omega_0 dt)^2 sigma W
+
+   Because the axis of the skew part g is q itself, M splits along q and across
+   it, which gives the inverse in closed form:
+
+     M^-1 r = (s_perp r + pi dt (r x q)) / (s_perp^2 + kappa^2)
+              + (1/s_par - s_perp / (s_perp^2 + kappa^2)) q (q.r) / |q|^2,
+     s_perp = 1 + pi dt gamma_perp,  s_par = 1 + pi dt gamma_par,  kappa = pi dt |q|.
+
+   For gamma_par == gamma_perp this is exactly gyrotropic_susceptibility's
+   precomputed inverse, and for q = 0 it is r / s_perp. */
+void gyrotropic_field_susceptibility::update_P(realnum *W[NUM_FIELD_COMPONENTS][2],
+                                               realnum *W_prev[NUM_FIELD_COMPONENTS][2],
+                                               realnum dt, const grid_volume &gv,
+                                               void *P_internal_data) const {
+  gyrotropy_data *d = (gyrotropy_data *)P_internal_data;
+  (void)W_prev; // unused
+  const realnum omega2pidt = 2 * pi * omega_0 * dt;
+  const realnum omega0dtsqr = omega2pidt * omega2pidt;
+  const realnum diag = 2 - (model == GYROTROPIC_DRUDE ? 0 : omega0dtsqr);
+  const realnum pt = pi * dt;
+  if (gv.dim == Dcyl) meep::abort("gyrotropic media require Cartesian coordinates\n");
+
+  FOR_COMPONENTS(c) DOCMP2 {
+    if (!d->P[c][cmp][0]) continue;
+    const direction d0 = component_direction(c);
+    const realnum *w0 = W[c][cmp], *s = sigma[c][d0];
+    if (!w0 || !s || (d0 != X && d0 != Y && d0 != Z))
+      meep::abort("gyrotropic media require 3D Cartesian fields\n");
+
+    const direction d1 = cycle_direction(gv.dim, d0, 1);
+    const direction d2 = cycle_direction(gv.dim, d0, 2);
+    const realnum *w1 = W[direction_component(c, d1)][cmp];
+    const realnum *w2 = W[direction_component(c, d2)][cmp];
+    realnum *p0 = d->P[c][cmp][d0], *pp0 = d->P_prev[c][cmp][d0];
+    realnum *p1 = d->P[c][cmp][d1], *pp1 = d->P_prev[c][cmp][d1];
+    realnum *p2 = d->P[c][cmp][d2], *pp2 = d->P_prev[c][cmp][d2];
+    const ptrdiff_t is = gv.stride(d0) * (is_magnetic(c) ? -1 : +1);
+    const ptrdiff_t is1 = gv.stride(d1) * (is_magnetic(c) ? -1 : +1);
+    const ptrdiff_t is2 = gv.stride(d2) * (is_magnetic(c) ? -1 : +1);
+
+    if (!pp1 || !pp2) meep::abort("gyrotropic media require 3D Cartesian fields\n");
+    if (sigma[c][d1] || sigma[c][d2])
+      meep::abort("gyrotropic media do not support anisotropic sigma\n");
+
+    // bias rows in the local frame: q0 along d0, q1 along d1, q2 along d2
+    const realnum *bq[3] = {coef[c][GYRO_FIELD_BX + (d0 - X)], coef[c][GYRO_FIELD_BX + (d1 - X)],
+                            coef[c][GYRO_FIELD_BX + (d2 - X)]};
+    const realnum *gperp = coef[c][GYRO_FIELD_GAMMA_PERP];
+    const realnum *gpar = coef[c][GYRO_FIELD_GAMMA_PAR];
+    if (!bq[0] || !bq[1] || !bq[2] || !gperp || !gpar)
+      meep::abort("gyrotropic_field_susceptibility: sigma without coefficient rows\n");
+
+    LOOP_OVER_VOL_OWNED(gv, c, i) {
+      const realnum q0 = bq[0][i], q1 = bq[1][i], q2 = bq[2][i];
+      const realnum q2sum = q0 * q0 + q1 * q1 + q2 * q2;
+      const realnum ga = gperp[i], gb = gpar[i];
+      const realnum P0 = p0[i], P1 = p1[i], P2 = p2[i];
+      const realnum Q0 = pp0[i], Q1 = pp1[i], Q2 = pp2[i];
+
+      // Gamma P- = gamma_perp P- + (gamma_par - gamma_perp) q (q.P-) / |q|^2
+      const realnum qdotQ = q0 * Q0 + q1 * Q1 + q2 * Q2;
+      const realnum dg = q2sum > 0 ? (gb - ga) * qdotQ / q2sum : 0;
+      const realnum G0 = ga * Q0 + dg * q0;
+      const realnum G1 = ga * Q1 + dg * q1;
+      const realnum G2 = ga * Q2 + dg * q2;
+
+      const realnum sw = omega0dtsqr * s[i];
+      // r = diag P - P- + pt Gamma P- - pt (P- x q) + sw W
+      const realnum r0 = diag * P0 - Q0 + pt * G0 - pt * (Q1 * q2 - Q2 * q1) + sw * w0[i];
+      const realnum r1 = diag * P1 - Q1 + pt * G1 - pt * (Q2 * q0 - Q0 * q2) +
+                         (w1 ? sw * OFFDIAGW(w1, is1, is) : 0);
+      const realnum r2 = diag * P2 - Q2 + pt * G2 - pt * (Q0 * q1 - Q1 * q0) +
+                         (w2 ? sw * OFFDIAGW(w2, is2, is) : 0);
+
+      // P+ = M^-1 r
+      const realnum sp = 1 + pt * ga, sa = 1 + pt * gb;
+      const realnum inv_den = 1 / (sp * sp + pt * pt * q2sum);
+      const realnum qdotr = q0 * r0 + q1 * r1 + q2 * r2;
+      const realnum par = q2sum > 0 ? (1 / sa - sp * inv_den) * qdotr / q2sum : 0;
+      pp0[i] = P0;
+      pp1[i] = P1;
+      pp2[i] = P2;
+      p0[i] = inv_den * (sp * r0 + pt * (r1 * q2 - r2 * q1)) + par * q0;
+      p1[i] = inv_den * (sp * r1 + pt * (r2 * q0 - r0 * q2)) + par * q1;
+      p2[i] = inv_den * (sp * r2 + pt * (r0 * q1 - r1 * q0)) + par * q2;
+    }
+  }
+}
+
+void gyrotropic_field_susceptibility::dump_params(h5file *h5f, size_t *start) {
+  size_t num_params = GYRO_FIELD_DUMP_PARAMS + 1;
+  size_t params_dims[1] = {num_params};
+  realnum params_data[] = {(realnum)GYRO_FIELD_DUMP_PARAMS, (realnum)get_id(), omega_0,
+                           (realnum)model};
+  h5f->write_chunk(1, start, params_dims, params_data);
+  *start += num_params;
+}
+
 } // namespace meep
 
 namespace meep {

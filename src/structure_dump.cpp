@@ -31,6 +31,91 @@ using namespace std;
 
 namespace meep {
 
+/* gyrotropic_field_susceptibility keeps GYRO_FIELD_NUM_ROWS coefficient rows
+   beside each component's diagonal sigma.  They are stored as one dataset per
+   (field type, chunk, position in the chiP list, component), named
+   "<E|H>_<chunk>_gf_<k>_<c>", holding the rows one after another (ntot
+   values each).  The set of datasets follows the (globally known) sigma_cd
+   list, so every process creates the same ones; the owner writes, and writes
+   zeros where its rows are locally trivial. */
+static void gyro_field_dataset_name(char *dname, size_t len, int ft, int chunk, int k, int c) {
+  snprintf(dname, len, "%c_%d_gf_%d_%d", ft == 0 ? 'E' : 'H', chunk, k, c);
+}
+
+static void dump_gyro_field_rows(h5file &file, structure_chunk **chunks, int num_chunks,
+                                 const size_t nsig[2], const std::vector<size_t> num_sigmas[2],
+                                 const std::vector<size_t> sigma_cd[2]) {
+  for (int i = 0; i < num_chunks; ++i) {
+    for (int ft = 0; ft < 2; ++ft) {
+      if (nsig[ft] == 0 || !num_sigmas[ft][i]) continue;
+      int k = 0;
+      for (susceptibility *sus = chunks[i]->chiP[ft]; sus; sus = sus->next, ++k) {
+        gyrotropic_field_susceptibility *gf = dynamic_cast<gyrotropic_field_susceptibility *>(sus);
+        if (!gf) continue;
+        for (size_t j = 0; j < nsig[ft] * 2; j += 2) {
+          const component c = component(sigma_cd[ft][j]);
+          if (direction(sigma_cd[ft][j + 1]) != component_direction(c)) continue;
+          char dname[64];
+          gyro_field_dataset_name(dname, sizeof(dname), ft, i, k, c);
+          const size_t ntot = chunks[i]->gv.ntot();
+          size_t total = ntot * GYRO_FIELD_NUM_ROWS;
+          file.create_data(dname, 1, &total);
+          if (chunks[i]->is_mine()) {
+            std::vector<realnum> zeros;
+            for (int r = 0; r < GYRO_FIELD_NUM_ROWS; ++r) {
+              size_t start = r * ntot, count = ntot;
+              const realnum *row = gf->coef[c][r];
+              if (!row) {
+                zeros.assign(ntot, 0);
+                row = zeros.data();
+              }
+              file.write_chunk(1, &start, &count, const_cast<realnum *>(row));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/* After structure::load has allocated sigma: give every gyrotropic field
+   susceptibility its coefficient rows wherever it has a diagonal sigma, read
+   from the file (zeros if a dataset is missing). */
+static void load_gyro_field_rows(h5file &file, structure_chunk **chunks, int num_chunks) {
+  for (int i = 0; i < num_chunks; ++i) {
+    for (int ft = 0; ft < 2; ++ft) {
+      int k = 0;
+      for (susceptibility *sus = chunks[i]->chiP[ft]; sus; sus = sus->next, ++k) {
+        gyrotropic_field_susceptibility *gf = dynamic_cast<gyrotropic_field_susceptibility *>(sus);
+        if (!gf) continue;
+        FOR_COMPONENTS(c) {
+          char dname[64];
+          gyro_field_dataset_name(dname, sizeof(dname), ft, i, k, c);
+          const bool exists = file.dataset_exists(dname);
+          size_t ntot = chunks[i]->gv.ntot();
+          if (exists) {
+            int rank;
+            size_t dims[3] = {0, 0, 0};
+            file.read_size(dname, &rank, dims, 1);
+            if (rank != 1 || dims[0] != ntot * GYRO_FIELD_NUM_ROWS)
+              meep::abort("inconsistent data size for %s in structure::load", dname);
+          }
+          const realnum *s = gf->sigma[c][component_direction(c)];
+          if (!chunks[i]->is_mine() || !s) continue;
+          for (int r = 0; r < GYRO_FIELD_NUM_ROWS; ++r) {
+            delete[] gf->coef[c][r];
+            gf->coef[c][r] = new realnum[ntot]();
+            if (exists) {
+              size_t start = r * ntot, count = ntot;
+              file.read_chunk(1, &start, &count, gf->coef[c][r]);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 // Write the parameters required to reconstruct the susceptibility (id, noise_amp (for noisy),
 // omega_0, gamma, no_omega_0_denominator)
 void structure::write_susceptibility_params(h5file *file, bool single_parallel_file,
@@ -192,12 +277,16 @@ void structure::dump(const char *filename, bool single_parallel_file) {
   for (int i = 0; i < num_chunks; ++i) {
     if (chunks[i]->is_mine()) {
       for (int ft = 0; ft < 2; ++ft) {
-        susceptibility *sus = chunks[i]->chiP[ft];
-        if (sus) {
-          for (int c = 0; c < NUM_FIELD_COMPONENTS; ++c) {
-            for (int d = 0; d < 5; ++d) {
-              if (sus->sigma[c][d]) { my_num_sigmas[ft][i] += 1; }
-            }
+        /* Count a (c, d) if any susceptibility of the list has it: a
+           medium confined to part of the cell (e.g. a bounded
+           gyrotropic_field_susceptibility) can be the head of the list and
+           still have no sigma on this chunk. */
+        for (int c = 0; c < NUM_FIELD_COMPONENTS; ++c) {
+          for (int d = 0; d < 5; ++d) {
+            bool any = false;
+            for (susceptibility *sus = chunks[i]->chiP[ft]; sus; sus = sus->next)
+              any = any || sus->sigma[c][d];
+            if (any) { my_num_sigmas[ft][i] += 1; }
           }
         }
       }
@@ -249,16 +338,16 @@ void structure::dump(const char *filename, bool single_parallel_file) {
       for (int i = 0; i < num_chunks; ++i) {
         if (done) { break; }
         if (chunks[i]->is_mine()) {
-          susceptibility *sus = chunks[i]->chiP[ft];
-          if (sus) {
-            for (int c = 0; c < NUM_FIELD_COMPONENTS; ++c) {
-              for (int d = 0; d < 5; ++d) {
-                if (sus->sigma[c][d]) {
-                  my_sigma_cd[ft][j] = c;
-                  my_sigma_cd[ft][j + 1] = d;
-                  j += 2;
-                  done = true;
-                }
+          for (int c = 0; c < NUM_FIELD_COMPONENTS; ++c) {
+            for (int d = 0; d < 5; ++d) {
+              bool any = false;
+              for (susceptibility *sus = chunks[i]->chiP[ft]; sus; sus = sus->next)
+                any = any || sus->sigma[c][d];
+              if (any) {
+                my_sigma_cd[ft][j] = c;
+                my_sigma_cd[ft][j + 1] = d;
+                j += 2;
+                done = true;
               }
             }
           }
@@ -299,9 +388,15 @@ void structure::dump(const char *filename, bool single_parallel_file) {
           if (chunks[i]->is_mine()) {
             susceptibility *sus = chunks[i]->chiP[ft];
             size_t start = 0;
+            std::vector<realnum> zeros;
             while (sus) {
               size_t count = chunks[i]->gv.ntot();
-              file.write_chunk(1, &start, &count, sus->sigma[c][d]);
+              const realnum *data = sus->sigma[c][d];
+              if (!data) { // this susceptibility has no (c, d) sigma on this chunk
+                zeros.assign(count, 0);
+                data = zeros.data();
+              }
+              file.write_chunk(1, &start, &count, const_cast<realnum *>(data));
               sus = sus->next;
               start += count;
             }
@@ -310,6 +405,8 @@ void structure::dump(const char *filename, bool single_parallel_file) {
       }
     }
   }
+
+  dump_gyro_field_rows(file, chunks, num_chunks, nsig, num_sigmas, sigma_cd);
 
   write_susceptibility_params(&file, single_parallel_file, "E_params", E_stuff);
   write_susceptibility_params(&file, single_parallel_file, "H_params", H_stuff);
@@ -405,6 +502,25 @@ susceptibility *make_sus_list_from_params(h5file *file, int rank, size_t dims[3]
         res = sus;
       }
       if (sus->next) sus = sus->next;
+    }
+    else if (num_params == gyrotropic_field_susceptibility::GYRO_FIELD_DUMP_PARAMS) {
+      // gyrotropic_field_susceptibility: id, omega_0, model (rows: load_gyro_field_rows)
+      size_t gf_dims[3] = {3, 0, 0};
+      realnum gf_params[3];
+      file->read_chunk(rank, &start, gf_dims, gf_params);
+      start += gf_dims[0];
+      const int id = (int)gf_params[0];
+      susceptibility *gf =
+          new gyrotropic_field_susceptibility(gf_params[1], (gyrotropy_model)gf_params[2]);
+      gf->ntot = ntot;
+      gf->set_id(id);
+      if (sus) {
+        sus->next = gf;
+        sus = sus->next;
+      }
+      else {
+        sus = res = gf;
+      }
     }
     else { meep::abort("Invalid number of susceptibility parameters in structure::load"); }
   }
@@ -768,5 +884,7 @@ void structure::load(const char *filename, bool single_parallel_file) {
       }
     }
   }
+
+  load_gyro_field_rows(file, chunks, num_chunks);
 }
 } // namespace meep

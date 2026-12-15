@@ -1588,6 +1588,8 @@ void _get_gradient(PyObject *grad, double scalegrad,
     memcpy(PyArray_DATA((PyArrayObject*) $result), &$1[0], vec_len * sizeof(int));
 }
 
+// per-point coefficient rows are internal; Python fills them via PlasmaMedium
+%ignore meep::gyrotropic_field_susceptibility::coef;
 %include "vec.i"
 %include "meep.hpp"
 
@@ -1745,6 +1747,112 @@ PyObject *active_communicator_allgather_json(PyObject *payload_object) {
 %include "meep/mympi.hpp"
 %include "meepgeom.hpp"
 %include "meep-python.hpp"
+
+//--------------------------------------------------
+// gyrotropic_field_susceptibility from a vectorized Python callback
+// (meep.plasma_medium.PlasmaMedium is the user-facing side)
+//--------------------------------------------------
+%{
+/* Adapts a Python callable
+       func(component: int, xyz: ndarray[n, 3]) -> (sigma[n], rows[5, n])
+   to meep::gyrotropic_coefficient_function.  xyz is a fresh copy, so the
+   callable may keep or modify it. */
+class py_gyrotropic_coefficient_function : public meep::gyrotropic_coefficient_function {
+public:
+  py_gyrotropic_coefficient_function(PyObject *func_, PyObject *bounds_)
+      : func(func_), has_bounds(false) {
+    Py_INCREF(func);
+    for (int d = 0; d < 3; ++d) lo[d] = hi[d] = 0;
+    if (bounds_ && bounds_ != Py_None) {
+      PyArrayObject *b = (PyArrayObject *)PyArray_FROMANY(bounds_, NPY_DOUBLE, 2, 2,
+                                                          NPY_ARRAY_IN_ARRAY);
+      if (!b || PyArray_DIMS(b)[0] != 2 || PyArray_DIMS(b)[1] != 3) {
+        Py_XDECREF(b);
+        if (!PyErr_Occurred())
+          PyErr_SetString(PyExc_ValueError, "plasma bounds must be ((xlo, ylo, zlo), (xhi, yhi, zhi))");
+        abort_with_stack_trace();
+      }
+      const double *v = (const double *)PyArray_DATA(b);
+      for (int d = 0; d < 3; ++d) {
+        lo[d] = v[d];
+        hi[d] = v[3 + d];
+      }
+      has_bounds = true;
+      Py_DECREF(b);
+    }
+  }
+  virtual ~py_gyrotropic_coefficient_function() {
+    SWIG_PYTHON_THREAD_SCOPED_BLOCK;
+    Py_DECREF(func);
+  }
+  virtual bool bounds(double lo_[3], double hi_[3]) const {
+    if (!has_bounds) return false;
+    for (int d = 0; d < 3; ++d) {
+      lo_[d] = lo[d];
+      hi_[d] = hi[d];
+    }
+    return true;
+  }
+  virtual void eval(meep::component c, size_t n, const double *xyz, double *sigma, double *rows) {
+    SWIG_PYTHON_THREAD_SCOPED_BLOCK;
+    npy_intp dims[2] = {(npy_intp)n, 3};
+    PyObject *pyxyz = PyArray_SimpleNew(2, dims, NPY_DOUBLE);
+    if (!pyxyz) abort_with_stack_trace();
+    memcpy(PyArray_DATA((PyArrayObject *)pyxyz), xyz, 3 * n * sizeof(double));
+    PyObject *pyc = PyLong_FromLong((long)c);
+    PyObject *ret = PyObject_CallFunctionObjArgs(func, pyc, pyxyz, NULL);
+    Py_DECREF(pyc);
+    Py_DECREF(pyxyz);
+    if (!ret) abort_with_stack_trace();
+    if (!PySequence_Check(ret) || PySequence_Size(ret) != 2) {
+      Py_DECREF(ret);
+      PyErr_SetString(PyExc_TypeError, "plasma coefficient callback must return (sigma, rows)");
+      abort_with_stack_trace();
+    }
+    PyObject *o_sigma = PySequence_GetItem(ret, 0);
+    PyObject *o_rows = PySequence_GetItem(ret, 1);
+    Py_DECREF(ret);
+    PyArrayObject *a_sigma =
+        (PyArrayObject *)PyArray_FROMANY(o_sigma, NPY_DOUBLE, 1, 1, NPY_ARRAY_IN_ARRAY);
+    PyArrayObject *a_rows =
+        (PyArrayObject *)PyArray_FROMANY(o_rows, NPY_DOUBLE, 2, 2, NPY_ARRAY_IN_ARRAY);
+    Py_XDECREF(o_sigma);
+    Py_XDECREF(o_rows);
+    if (!a_sigma || !a_rows || PyArray_DIMS(a_sigma)[0] != (npy_intp)n ||
+        PyArray_DIMS(a_rows)[0] != meep::GYRO_FIELD_NUM_ROWS ||
+        PyArray_DIMS(a_rows)[1] != (npy_intp)n) {
+      Py_XDECREF(a_sigma);
+      Py_XDECREF(a_rows);
+      if (!PyErr_Occurred())
+        PyErr_SetString(PyExc_ValueError,
+                        "plasma coefficient callback must return sigma of shape (n,) and rows "
+                        "of shape (5, n)");
+      abort_with_stack_trace();
+    }
+    memcpy(sigma, PyArray_DATA(a_sigma), n * sizeof(double));
+    memcpy(rows, PyArray_DATA(a_rows), meep::GYRO_FIELD_NUM_ROWS * n * sizeof(double));
+    Py_DECREF(a_sigma);
+    Py_DECREF(a_rows);
+  }
+
+private:
+  PyObject *func;
+  bool has_bounds;
+  double lo[3], hi[3];
+};
+%}
+
+%feature("nothreadallow") _add_gyrotropic_field_susceptibility;
+%inline %{
+void _add_gyrotropic_field_susceptibility(meep::structure *s, PyObject *func, PyObject *bounds,
+                                          double frequency, bool drude, bool magnetic) {
+  if (!s) meep::abort("_add_gyrotropic_field_susceptibility: no structure");
+  py_gyrotropic_coefficient_function f(func, bounds);
+  meep::gyrotropic_field_susceptibility sus(
+      frequency, drude ? meep::GYROTROPIC_DRUDE : meep::GYROTROPIC_LORENTZIAN);
+  s->add_gyrotropic_field_susceptibility(f, magnetic ? meep::H_stuff : meep::E_stuff, sus);
+}
+%}
 
 %include "typemaps.i"
 %template(near_src_data) std::vector<meep::sourcedata>;
@@ -2038,6 +2146,13 @@ PyObject *_get_array_slice_dimensions(meep::fields *f, const meep::volume &where
     )
     from .verbosity_mgr import (
         Verbosity
+    )
+    from .plasma_medium import (
+        ColdPlasmaClosure,
+        GridProfile,
+        PlasmaCoefficients,
+        PlasmaMedium,
+        PlasmaState,
     )
 
     if with_mpi():
