@@ -15,7 +15,7 @@ coefficients).
 """
 
 import os
-import tempfile
+import shutil
 import unittest
 
 import numpy as np
@@ -154,13 +154,63 @@ class TestPlasmaMediumEquivalence(unittest.TestCase):
         )
         ref = self._sim(plasma_media=[med])
         ref.init_sim()
-        with tempfile.TemporaryDirectory() as d:
-            fname = os.path.join(d, "structure.h5")
-            ref.dump_structure(fname)
-            f_ref = self._fields(ref)
-            loaded = self._sim(plasma_media=[med])
-            loaded.load_structure_file = fname
-            f_new = self._fields(loaded)
+        # a path every MPI rank sees (a TemporaryDirectory differs per rank)
+        d = os.path.join(os.getcwd(), "_plasma_medium_dump")
+        os.makedirs(d, exist_ok=True)
+        fname = os.path.join(d, "structure.h5")
+        ref.dump_structure(fname)
+        f_ref = self._fields(ref)
+        loaded = self._sim(plasma_media=[med])
+        loaded.load_structure_file = fname
+        f_new = self._fields(loaded)
+        mp.all_wait()
+        if mp.am_master():
+            shutil.rmtree(d, ignore_errors=True)
+        self.assert_fields_close(f_new, f_ref, 1e-12)
+
+
+    def test_dump_load_mixed_partial(self):
+        # A geometry Lorentzian slab plus a plasma bounded to the other end of
+        # the cell, split into 4 chunks: the plasma (head of each chiP list)
+        # has no sigma on some chunks where the geometry has.  The structure
+        # dump used to look only at the list head there.
+        geo = [
+            mp.Block(
+                center=mp.Vector3(0, 0, -0.6),
+                size=mp.Vector3(mp.inf, mp.inf, 0.6),
+                material=mp.Medium(
+                    epsilon=1.5,
+                    E_susceptibilities=[
+                        mp.LorentzianSusceptibility(frequency=1.1, gamma=0.05, sigma=0.5)
+                    ],
+                ),
+            )
+        ]
+        med = mp.PlasmaMedium(
+            closure=raw_closure(0.8, np.array([0.1, 0.3, 0.6]), 0.04, gamma_par=0.01),
+            n_e=1.0,
+            frequency=self.fp,
+            bounds=((-1, -1, 0.4), (1, 1, 0.9)),
+        )
+
+        def sim():
+            s = self._sim(geometry=geo, plasma_media=[med])
+            s.num_chunks = 4
+            return s
+
+        d = os.path.join(os.getcwd(), "_plasma_medium_dump_mixed")
+        os.makedirs(d, exist_ok=True)
+        fname = os.path.join(d, "structure.h5")
+        ref = sim()
+        ref.init_sim()
+        ref.dump_structure(fname)
+        f_ref = self._fields(ref)
+        loaded = sim()
+        loaded.load_structure_file = fname
+        f_new = self._fields(loaded)
+        mp.all_wait()
+        if mp.am_master():
+            shutil.rmtree(d, ignore_errors=True)
         self.assert_fields_close(f_new, f_ref, 1e-12)
 
 
@@ -251,6 +301,9 @@ class TestPlasmaMediumPhysics(unittest.TestCase):
             s0.run(until_after_sources=stop())
             inc, rdata = mp.get_fluxes(t0)[0], s0.get_flux_data(r0)
             s, r, t = build(geometry, plasma)
+            # init first: on this fork, loading DFT data into an uninitialized
+            # Simulation segfaults (in _load_dft_data); stock MEEP allows it
+            s.init_sim()
             s.load_minus_flux_data(r, rdata)
             s.run(until_after_sources=stop())
             return 1 + mp.get_fluxes(r)[0] / inc - mp.get_fluxes(t)[0] / inc
@@ -272,7 +325,8 @@ class TestPlasmaMediumPhysics(unittest.TestCase):
 
         A_par = absorbed(gyro_slab(nu_par), None, (1, 0))
         A_perp = absorbed(gyro_slab(nu_perp), None, (0, 1))
-        inslab = lambda x, y, z: np.abs(z) < slab / 2  # noqa: E731
+        # inclusive, like a Block: the faces z = +-1.5 lie on Ex/Ey grid planes
+        inslab = lambda x, y, z: np.abs(z) <= slab / 2 + 1e-9  # noqa: E731
         med = mp.PlasmaMedium(
             closure=raw_closure(1.0, np.array([fc, 0, 0]), nu_perp, gamma_par=nu_par),
             n_e=1.0,

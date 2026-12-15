@@ -59,7 +59,8 @@ static void dump_gyro_field_rows(h5file &file, structure_chunk **chunks, int num
           gyro_field_dataset_name(dname, sizeof(dname), ft, i, k, c);
           const size_t ntot = chunks[i]->gv.ntot();
           size_t total = ntot * GYRO_FIELD_NUM_ROWS;
-          file.create_data(dname, 1, &total);
+          file.create_data(dname, 1, &total, false /* append_data */,
+                           sizeof(realnum) == sizeof(float) /* single_precision */);
           if (chunks[i]->is_mine()) {
             std::vector<realnum> zeros;
             for (int r = 0; r < GYRO_FIELD_NUM_ROWS; ++r) {
@@ -384,7 +385,9 @@ void structure::dump(const char *filename, bool single_parallel_file) {
           int d = sigma_cd[ft][j + 1];
           snprintf(dname, 20, "%c_%d_sigma_%d_%d", ft == 0 ? 'E' : 'H', i, c, d);
           size_t ntot = chunks[i]->gv.ntot() * num_sus[ft];
-          file.create_data(dname, 1, &ntot);
+          // native precision, so a loaded structure is the one that was dumped
+          file.create_data(dname, 1, &ntot, false /* append_data */,
+                           sizeof(realnum) == sizeof(float) /* single_precision */);
           if (chunks[i]->is_mine()) {
             susceptibility *sus = chunks[i]->chiP[ft];
             size_t start = 0;
