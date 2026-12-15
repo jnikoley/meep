@@ -558,6 +558,8 @@ uint64_t signature(const MaterialIR &ir, bool include_rank_layout, bool portable
           mix_u64(h, c.loop_count[component]);
         }
       for (int d = 0; d < 6; ++d) mix_u64(h, c.pml_elements[d]);
+      mix_u64(h, c.sigma_rows.size());
+      for (uint64_t row : c.sigma_rows) mix_u64(h, row);
     }
   }
   if (include_rank_layout) {
@@ -1063,9 +1065,23 @@ struct PrismCellIndex {
   uint32_t nx, ny;
   std::vector<uint8_t> state; // 0 outside, 1 inside, 2 boundary
 };
+/* Uniform grid of bins over the owned chunks, used by every point and pixel
+   lookup during capture (object_at_point scans the active images in order,
+   and with hundreds of nested objects, e.g. plasma shells, that scan
+   dominated capture). Each bin lists, in active_images order, the active
+   images whose bounds padded by `pad` reach it. A query box no wider than
+   `pad` whose center lies in a bin can only touch images in that bin's list,
+   so scanning the list gives the full scan's answer. MEEP_IMAGE_BINS=0
+   disables it. */
+struct ImageBinIndex {
+  double low[3], high[3], inv_h[3], pad;
+  uint32_t n[3];
+  std::vector<uint32_t> offsets, images;
+};
 struct PrismIndexSet {
   const MaterialIR *ir;
   std::vector<std::unique_ptr<PrismCellIndex> > by_object;
+  std::unique_ptr<ImageBinIndex> bins;
 };
 std::atomic<const PrismIndexSet *> active_prism_indexes(nullptr);
 /* Owner of the index between capture and host averaging (one capture at a
@@ -1136,6 +1152,161 @@ std::unique_ptr<PrismCellIndex> build_prism_index(const MaterialIRObject &object
   return index;
 }
 
+size_t image_bin_coordinate(const ImageBinIndex &bins, int axis, double x) {
+  if (bins.n[axis] == 1) return 0;
+  // monotone in x, so a center between two padded bounds lands between their bins
+  return std::min<size_t>(bins.n[axis] - 1, size_t((x - bins.low[axis]) * bins.inv_h[axis]));
+}
+
+/* Bounds of the points an image can contain: its bounding box, which libctl
+   gives a wedge as for the whole cylinder, tightened for wedges to the
+   sector's extent (per axis, the extremes over the angle range of
+   e1 cos t + e2 sin t, the axis point and the two caps). */
+void image_bin_bounds(const MaterialIR &ir, const MaterialIRGeometryImage &image, double lo[3],
+                      double hi[3]) {
+  for (int a = 0; a < 3; ++a) lo[a] = image.low[a], hi[a] = image.high[a];
+  const MaterialIRObject &object = ir.objects[image.object];
+  if (object.kind != geometric_object::CYLINDER || object_subtype(object) != 1 ||
+      object.parameters.size() < 19)
+    return;
+  for (int i = 0; i < 9; ++i)
+    if (ir.lattice_metric[i] != ((i % 4) == 0 ? 1.0 : 0.0)) return;
+  const double *p = object.parameters.data(), *axis = p + 3, *e1 = p + 13, *e2 = p + 16;
+  const double two_pi = 2.0 * 3.14159265358979323846, wedge = p[9];
+  const auto dot = [](const double *u, const double *v) {
+    return u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+  };
+  if (!(wedge > 0.0 && wedge < two_pi) || fabs(dot(axis, axis) - 1.0) > 1e-12 ||
+      fabs(dot(e1, e1) - 1.0) > 1e-12 || fabs(dot(e2, e2) - 1.0) > 1e-12 ||
+      fabs(dot(e1, e2)) > 1e-12 || fabs(dot(e1, axis)) > 1e-12 || fabs(dot(e2, axis)) > 1e-12)
+    return;
+  const double radius = fabs(p[6]), half_height = 0.5 * fabs(p[7]);
+  const auto in_sweep = [&](double angle) {
+    angle = fmod(angle, two_pi);
+    if (angle < 0.0) angle += two_pi;
+    return angle <= wedge;
+  };
+  for (int a = 0; a < 3; ++a) {
+    // e1[a] cos t + e2[a] sin t = amplitude cos(t - phase), t in [0, wedge]
+    const double amplitude = hypot(e1[a], e2[a]), phase = atan2(e2[a], e1[a]);
+    const double c0 = cos(phase), c1 = cos(wedge - phase);
+    const double top = in_sweep(phase) ? 1.0 : std::max(c0, c1);
+    const double bottom = in_sweep(phase + 0.5 * two_pi) ? -1.0 : std::min(c0, c1);
+    const double base = p[a] + image.shift[a], axial = fabs(axis[a]) * half_height;
+    lo[a] = std::max(lo[a], base - axial + radius * amplitude * std::min(0.0, bottom));
+    hi[a] = std::min(hi[a], base + axial + radius * amplitude * std::max(0.0, top));
+  }
+}
+
+std::unique_ptr<ImageBinIndex> build_image_bins(const MaterialIR &ir, const structure &s) {
+  std::unique_ptr<ImageBinIndex> bins(new ImageBinIndex);
+  bool have = false;
+  double inva = 0;
+  for (int i = 0; i < s.num_chunks; ++i) {
+    if (!s.chunks[i]->is_mine()) continue;
+    const geom_box chunk = meep_geom::gv2box(s.chunks[i]->gv.pad().surroundings());
+    const double low[3] = {chunk.low.x, chunk.low.y, chunk.low.z};
+    const double high[3] = {chunk.high.x, chunk.high.y, chunk.high.z};
+    for (int a = 0; a < 3; ++a) {
+      bins->low[a] = have ? std::min(bins->low[a], low[a]) : low[a];
+      bins->high[a] = have ? std::max(bins->high[a], high[a]) : high[a];
+    }
+    inva = std::max(inva, s.chunks[i]->gv.inva);
+    have = true;
+  }
+  if (!have || !(inva > 0) || ir.active_images.size() < 8) return nullptr;
+  bins->pad = 1.01 * inva; // a pixel is inva wide
+  double volume = 1;
+  int axes = 0;
+  for (int a = 0; a < 3; ++a)
+    if (bins->high[a] > bins->low[a]) {
+      bins->low[a] -= bins->pad;
+      bins->high[a] += bins->pad;
+      volume *= bins->high[a] - bins->low[a];
+      ++axes;
+    }
+  if (!axes || !std::isfinite(volume)) return nullptr;
+  /* About 2^20 bins, no narrower than a pixel; coarsened while the lists
+     would exceed 2^25 entries (big objects are listed in every bin). */
+  double h = std::max(bins->pad, std::pow(volume / double(1 << 20), 1.0 / axes));
+  /* Bounds per active image, padded and clipped to the binned region
+     (empty when it does not reach it). */
+  std::vector<double> bounds(6 * ir.active_images.size());
+  for (size_t k = 0; k < ir.active_images.size(); ++k) {
+    double *lo = &bounds[6 * k], *hi = lo + 3;
+    image_bin_bounds(ir, ir.images[ir.active_images[k]], lo, hi);
+    for (int a = 0; a < 3; ++a) {
+      lo[a] = std::max(bins->low[a], lo[a] - bins->pad);
+      hi[a] = std::min(bins->high[a], hi[a] + bins->pad);
+    }
+  }
+  const auto reaches = [&](size_t k) {
+    const double *lo = &bounds[6 * k], *hi = lo + 3;
+    return lo[0] <= hi[0] && lo[1] <= hi[1] && lo[2] <= hi[2];
+  };
+  const auto for_bins = [&](size_t k, const std::function<void(size_t)> &visit) {
+    size_t range[3][2];
+    for (int a = 0; a < 3; ++a) {
+      range[a][0] = image_bin_coordinate(*bins, a, bounds[6 * k + a]);
+      range[a][1] = image_bin_coordinate(*bins, a, bounds[6 * k + 3 + a]);
+    }
+    for (size_t i = range[0][0]; i <= range[0][1]; ++i)
+      for (size_t j = range[1][0]; j <= range[1][1]; ++j)
+        for (size_t l = range[2][0]; l <= range[2][1]; ++l)
+          visit((i * bins->n[1] + j) * bins->n[2] + l);
+  };
+  for (;;) {
+    for (int a = 0; a < 3; ++a) {
+      const double extent = bins->high[a] - bins->low[a];
+      bins->n[a] = extent > 0 ? uint32_t(std::ceil(extent / h)) : 1;
+      bins->inv_h[a] = extent > 0 ? bins->n[a] / extent : 0;
+    }
+    size_t entries = 0;
+    for (size_t k = 0; k < ir.active_images.size(); ++k) {
+      if (!reaches(k)) continue;
+      size_t count = 1;
+      for (int a = 0; a < 3; ++a)
+        count *= image_bin_coordinate(*bins, a, bounds[6 * k + 3 + a]) -
+                 image_bin_coordinate(*bins, a, bounds[6 * k + a]) + 1;
+      entries += count;
+    }
+    if (entries <= (size_t(1) << 25)) break;
+    h *= 1.26;
+  }
+  const size_t nbins = size_t(bins->n[0]) * bins->n[1] * bins->n[2];
+  bins->offsets.assign(nbins + 1, 0);
+  for (size_t k = 0; k < ir.active_images.size(); ++k)
+    if (reaches(k)) for_bins(k, [&](size_t bin) { ++bins->offsets[bin + 1]; });
+  for (size_t b = 0; b < nbins; ++b) bins->offsets[b + 1] += bins->offsets[b];
+  bins->images.resize(bins->offsets[nbins]);
+  std::vector<uint32_t> cursor(bins->offsets.begin(), bins->offsets.end() - 1);
+  for (size_t k = 0; k < ir.active_images.size(); ++k)
+    if (reaches(k))
+      for_bins(k, [&](size_t bin) { bins->images[cursor[bin]++] = ir.active_images[k]; });
+  return bins;
+}
+
+struct ImageSpan {
+  const uint32_t *first, *last;
+};
+
+/* Active images, in order, that may contain a point of the box [lo, hi]. */
+ImageSpan candidate_images(const MaterialIR &ir, const PrismIndexSet *indexes, const double lo[3],
+                           const double hi[3]) {
+  const ImageSpan all = {ir.active_images.data(),
+                         ir.active_images.data() + ir.active_images.size()};
+  if (!indexes || indexes->ir != &ir || !indexes->bins) return all;
+  const ImageBinIndex &bins = *indexes->bins;
+  size_t bin = 0;
+  for (int a = 0; a < 3; ++a) {
+    const double center = 0.5 * (lo[a] + hi[a]);
+    if (!(hi[a] - lo[a] <= bins.pad && center >= bins.low[a] && center <= bins.high[a]))
+      return all;
+    bin = bin * bins.n[a] + image_bin_coordinate(bins, a, center);
+  }
+  return ImageSpan{bins.images.data() + bins.offsets[bin], bins.images.data() + bins.offsets[bin + 1]};
+}
+
 bool image_contains(const MaterialIR &ir, uint32_t image_index, vector3 point) {
   const MaterialIRGeometryImage &image = ir.images[image_index];
   if (point.x < image.low[0] || point.x > image.high[0] || point.y < image.low[1] ||
@@ -1196,10 +1367,13 @@ uint32_t point_variable_cause(const MaterialIR &ir, const PointObjectResult &poi
 }
 
 PointObjectResult object_at_point(const MaterialIR &ir, vector3 point) {
-  for (uint32_t active : ir.active_images)
-    if (image_contains(ir, active, point)) {
-      const MaterialIRGeometryImage &image = ir.images[active];
-      return PointObjectResult{image.object, active, uint32_t(ir.objects[image.object].material),
+  const double at[3] = {point.x, point.y, point.z};
+  const ImageSpan images =
+      candidate_images(ir, active_prism_indexes.load(std::memory_order_acquire), at, at);
+  for (const uint32_t *active = images.first; active != images.last; ++active)
+    if (image_contains(ir, *active, point)) {
+      const MaterialIRGeometryImage &image = ir.images[*active];
+      return PointObjectResult{image.object, *active, uint32_t(ir.objects[image.object].material),
                                image.precedence};
     }
   return PointObjectResult{std::numeric_limits<uint32_t>::max(),
@@ -1302,6 +1476,81 @@ double grid_value_at_point(const MaterialIR &ir, vector3 point, uint32_t winning
          (tanh_beta_eta + tanh(beta * (1.0 - eta)));
 }
 
+/* image_pixel_state for cylinders, cones and wedges (the box [lo, hi] is
+   already padded). The test in material_geometry_numeric::contains bounds the
+   axial coordinate, the distance from the axis (by the radius, which varies
+   linearly along a cone) and, for a wedge, the angle about the axis. Over the
+   box the axial coordinate spans center +- the box's projected half extent,
+   the distance from the axis center +- the half diagonal, and the angle
+   center +- asin(half diagonal / distance); answers keep a margin from every
+   bound. */
+int cylinder_pixel_state(const MaterialIR &ir, const MaterialIRObject &object,
+                         const MaterialIRGeometryImage &image, const double lo[3],
+                         const double hi[3]) {
+  const std::vector<double> &parameters = object.parameters;
+  const int subtype = object_subtype(object);
+  if (parameters.size() < (subtype == 1 ? 19u : 10u)) return 2;
+  for (int i = 0; i < 9; ++i)
+    if (ir.lattice_metric[i] != ((i % 4) == 0 ? 1.0 : 0.0)) return 2;
+  const double axis[3] = {parameters[3], parameters[4], parameters[5]};
+  if (fabs(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2] - 1.0) > 1e-12) return 2;
+  double r[3], scale = 1.0, half_diagonal2 = 0.0, axial_extent = 0.0;
+  for (int a = 0; a < 3; ++a) {
+    r[a] = 0.5 * (lo[a] + hi[a]) - image.shift[a] - parameters[a];
+    const double half = 0.5 * (hi[a] - lo[a]);
+    half_diagonal2 += half * half;
+    axial_extent += fabs(axis[a]) * half;
+    scale = std::max({scale, fabs(lo[a]), fabs(hi[a]), fabs(image.shift[a]), fabs(parameters[a])});
+  }
+  const double height = parameters[7], r0 = parameters[6];
+  scale = std::max({scale, fabs(height), fabs(r0), subtype == 2 ? fabs(parameters[9]) : 0.0});
+  const double eps = 1e-9 * scale, eps2 = 1e-9 * scale * scale;
+  const double half_diagonal = sqrt(half_diagonal2);
+  const double axial = axis[0] * r[0] + axis[1] * r[1] + axis[2] * r[2];
+  const double axial_lo = axial - axial_extent, axial_hi = axial + axial_extent;
+  if (axial_lo > 0.5 * height + eps || axial_hi < -0.5 * height - eps) return 0;
+  const double perpendicular[3] = {r[0] - axial * axis[0], r[1] - axial * axis[1],
+                                   r[2] - axial * axis[2]};
+  const double distance = sqrt(perpendicular[0] * perpendicular[0] +
+                               perpendicular[1] * perpendicular[1] +
+                               perpendicular[2] * perpendicular[2]);
+  const double near = std::max(0.0, distance - half_diagonal), far = distance + half_diagonal;
+  double radius_lo = fabs(r0), radius_hi = fabs(r0); // |radius| over the box
+  if (subtype == 2) {
+    if (!(height > 0)) return 2;
+    const double ra = r0 + (axial_lo / height + 0.5) * (parameters[9] - r0);
+    const double rb = r0 + (axial_hi / height + 0.5) * (parameters[9] - r0);
+    radius_hi = std::max(fabs(ra), fabs(rb));
+    radius_lo = (ra > 0) == (rb > 0) ? std::min(fabs(ra), fabs(rb)) : 0.0;
+  }
+  if (near * near > radius_hi * radius_hi + eps2) return 0;
+  int angular = 1; // wedge: 1 inside its angle, 0 outside, 2 undecided
+  if (subtype == 1 && parameters[9] < 2.0 * 3.14159265358979323846) {
+    const double *e1 = parameters.data() + 13, *e2 = parameters.data() + 16;
+    const double n1 = e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2];
+    const double n2 = e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2];
+    const double n12 = e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2];
+    const double u = e1[0] * r[0] + e1[1] * r[1] + e1[2] * r[2];
+    const double w = e2[0] * r[0] + e2[1] * r[1] + e2[2] * r[2];
+    const double planar = sqrt(u * u + w * w), wedge = parameters[9];
+    angular = 2;
+    if (wedge > 0.0 && fabs(n1 - 1.0) < 1e-12 && fabs(n2 - 1.0) < 1e-12 && fabs(n12) < 1e-12 &&
+        planar > 2.0 * half_diagonal + eps) {
+      const double two_pi = 2.0 * 3.14159265358979323846, margin = 1e-9;
+      double angle = atan2(w, u);
+      if (angle < 0.0) angle += two_pi;
+      const double spread = asin(half_diagonal / planar) + margin;
+      if (angle - spread > 0.0 && angle + spread < wedge) angular = 1;
+      else if (angle - spread > wedge && angle + spread < two_pi) angular = 0;
+    }
+  }
+  if (angular == 0) return 0;
+  if (angular == 1 && axial_lo > -0.5 * height + eps && axial_hi < 0.5 * height - eps &&
+      far * far < radius_lo * radius_lo - eps2)
+    return 1;
+  return 2;
+}
+
 /* Whether every sample point of `pixel` (all lie in the closed box) is
    outside (0) or inside (1) an image, decided without per-point tests; 2 when
    it cannot be decided cheaply. Uses the prism cell index for many-vertex
@@ -1318,6 +1567,7 @@ int image_pixel_state(const MaterialIR &ir, const PrismIndexSet &indexes, uint32
   for (int a = 0; a < 3; ++a)
     if (hi[a] < image.low[a] || lo[a] > image.high[a]) return 0;
   const MaterialIRObject &object = ir.objects[image.object];
+  if (object.kind == geometric_object::CYLINDER) return cylinder_pixel_state(ir, object, image, lo, hi);
   const size_t n = object.fixed_vertex_count;
   if (object.kind != geometric_object::PRISM || n < 3 || object.parameters.size() < 20) return 2;
   const double *m = object.parameters.data() + 11;
@@ -1374,12 +1624,15 @@ FrontObjectResult classify_front_object(const MaterialIR &ir, const meep::volume
   const PrismIndexSet *indexes = active_prism_indexes.load(std::memory_order_acquire);
   if (indexes && indexes->ir == &ir) {
     const geom_box pixel = meep_geom::gv2box(v);
+    const double lo[3] = {pixel.low.x, pixel.low.y, pixel.low.z};
+    const double hi[3] = {pixel.high.x, pixel.high.y, pixel.high.z};
+    const ImageSpan images = candidate_images(ir, indexes, lo, hi);
     uint32_t winner = std::numeric_limits<uint32_t>::max();
     bool decided = true;
-    for (uint32_t active : ir.active_images) {
-      const int state = image_pixel_state(ir, *indexes, active, pixel);
+    for (const uint32_t *active = images.first; active != images.last; ++active) {
+      const int state = image_pixel_state(ir, *indexes, *active, pixel);
       if (state == 2) { decided = false; break; }
-      if (state == 1) { winner = active; break; }
+      if (state == 1) { winner = *active; break; }
     }
     if (decided) {
       PointObjectResult point = {std::numeric_limits<uint32_t>::max(),
@@ -1485,14 +1738,95 @@ FrontObjectResult classify_front_object_sampled(const MaterialIR &ir, const meep
 }
 
 bool ir_material_is_metal(const MaterialIRMaterial &material, field_type ft) {
-  if (material.kind == meep_geom::material_data::PERFECT_METAL) return ft == E_stuff;
+  const bool electric = ft == E_stuff || ft == D_stuff;
+  if (material.kind == meep_geom::material_data::PERFECT_METAL) return electric;
   if (material.kind != meep_geom::material_data::MEDIUM &&
       material.kind != meep_geom::material_data::MATERIAL_FILE)
     return false;
-  const size_t diagonal = ft == E_stuff ? 0 : 9;
+  const size_t diagonal = electric ? 0 : 9;
   return material.parameters.size() > diagonal + 2 &&
          (material.parameters[diagonal] < 0.0 || material.parameters[diagonal + 1] < 0.0 ||
           material.parameters[diagonal + 2] < 0.0);
+}
+
+/* A plain medium's chi1inv is set by its eps tensor (E and D rows) or its mu
+   tensor (H and B rows) alone, and subpixel averaging mixes only those, so a
+   pixel whose materials share that tensor averages to it whatever their
+   susceptibilities, conductivities or nonlinearities: bulk work.  Without this
+   a medium cut into many objects of one eps -- a plasma meshed as shells, each
+   carrying its own susceptibility -- makes every object boundary an interface
+   patch with a full cubature, which averages 1 with 1.  MEEP_EPSMU_BULK=0
+   restores the full-record test. */
+bool epsmu_bulk_enabled() {
+  static const bool enabled = [] {
+    const char *e = std::getenv("MEEP_EPSMU_BULK");
+    return !(e && e[0] == '0');
+  }();
+  return enabled;
+}
+
+bool same_chi1inv_medium(const MaterialIR &ir, uint32_t a_index, uint32_t b_index,
+                         field_type ft) {
+  if (a_index == b_index) return true;
+  const MaterialIRMaterial &a = ir.materials[a_index], &b = ir.materials[b_index];
+  if (a.kind != meep_geom::material_data::MEDIUM || b.kind != meep_geom::material_data::MEDIUM)
+    return false;
+  /* comparison_medium as append_medium writes it: eps diag (3) and offdiag
+     (3 complex), then mu diag (3) and offdiag (3 complex). */
+  const size_t n = 9, first = (ft == E_stuff || ft == D_stuff) ? 0 : n;
+  if (a.comparison_medium.size() < first + n || b.comparison_medium.size() < first + n)
+    return false;
+  return std::equal(a.comparison_medium.begin() + first,
+                    a.comparison_medium.begin() + first + n,
+                    b.comparison_medium.begin() + first);
+}
+
+/* An ambiguous pixel (three or more objects among its samples) is bulk too
+   when every sample is a plain medium with the chi1inv of the front one: the
+   samples are classify_front_object_sampled's, so this sees exactly the
+   materials the averaging would have. */
+bool samples_share_chi1inv(const MaterialIR &ir, const meep::volume &v, uint32_t reference,
+                           field_type ft) {
+  const int num_neighbors[3] = {3, 5, 9};
+  const int neighbors[3][9][3] = {{{0, 0, 0}, {0, 0, -1}, {0, 0, 1}},
+                                  {{0, 0, 0}, {-1, -1, 0}, {1, 1, 0},
+                                   {-1, 1, 0}, {1, -1, 0}},
+                                  {{0, 0, 0}, {1, 1, 1}, {1, 1, -1}, {1, -1, 1},
+                                   {1, -1, -1}, {-1, 1, 1}, {-1, 1, -1},
+                                   {-1, -1, 1}, {-1, -1, -1}}};
+  const geom_box pixel = meep_geom::gv2box(v);
+  const vector3 center = meep_geom::vec_to_vector3(v.center());
+  const double half[3] = {(pixel.high.x - pixel.low.x) * 0.5,
+                          (pixel.high.y - pixel.low.y) * 0.5,
+                          (pixel.high.z - pixel.low.z) * 0.5};
+  const int dimension_index = meep::number_of_directions(v.dim) - 1;
+  for (int i = 0; i < num_neighbors[dimension_index]; ++i) {
+    const vector3 q = {center.x + neighbors[dimension_index][i][0] * half[0],
+                       center.y + neighbors[dimension_index][i][1] * half[1],
+                       center.z + neighbors[dimension_index][i][2] * half[2]};
+    const PointObjectResult point = object_at_point(ir, q);
+    if (point_variable_cause(ir, point) != material_variable_none ||
+        !same_chi1inv_medium(ir, reference, point.material, ft))
+      return false;
+  }
+  return true;
+}
+
+/* The capture's bulk test for an averaged chi1inv row, shared with the
+   validators: one material, or a metal side (MEEP does not average metals),
+   or (MEEP_EPSMU_BULK) materials that all share the row's eps/mu tensor. */
+bool chi1inv_pixel_is_bulk(const MaterialIR &ir, const FrontObjectResult &front,
+                           const meep::volume &v, field_type ft) {
+  if (!front.ambiguous) {
+    if (material_records_equal(ir, front.front, front.behind) ||
+        ir_material_is_metal(ir.materials[front.front], ft) ||
+        ir_material_is_metal(ir.materials[front.behind], ft))
+      return true;
+    return epsmu_bulk_enabled() && !front.variable_material &&
+           same_chi1inv_medium(ir, front.front, front.behind, ft);
+  }
+  return epsmu_bulk_enabled() && !front.variable_material &&
+         samples_share_chi1inv(ir, v, front.front, ft);
 }
 
 bool axis_aligned_block_face(const MaterialIR &ir, uint32_t object_index, uint32_t image_index,
@@ -1918,6 +2252,68 @@ std::shared_ptr<const void> capture_material_ir(const structure &s,
     }
   }
   capture_geometry_images(*ir, s, geps, objects);
+  /* Susceptibility sigma rows per chunk: only where an object whose material
+     carries a susceptibility overlaps the chunk (padded by a cell, plus one
+     more for the Yee offsets), and only along the chunk's own field
+     directions.  Elsewhere every row would classify as zero and be elided,
+     but only after the device has reserved them: with a plasma of many
+     distinct shells that superset is most of the GPU memory.  Materials the
+     IR cannot bound (callbacks, grids, files, a susceptible default) keep the
+     full superset, as does MEEP_GPU_SIGMA_SUPERSET=1. */
+  {
+    const char *env = getenv("MEEP_GPU_SIGMA_SUPERSET");
+    bool superset = env && atoi(env);
+    bool any_susceptible = false;
+    for (const MaterialIRMaterial &material : ir->materials) {
+      const bool susceptible = material.e_susceptibilities || material.h_susceptibilities;
+      any_susceptible = any_susceptible || susceptible;
+      if (material.host_callback || material.kind == meep_geom::material_data::MATERIAL_USER ||
+          material.kind == meep_geom::material_data::MATERIAL_GRID ||
+          material.kind == meep_geom::material_data::MATERIAL_FILE)
+        superset = true;
+    }
+    {
+      const MaterialIRMaterial &root = ir->materials[ir->default_material];
+      superset = superset || root.e_susceptibilities || root.h_susceptibilities;
+    }
+    for (MaterialIRChunk &chunk : ir->chunks) {
+      chunk.sigma_rows.clear();
+      if (!chunk.owned || !any_susceptible) continue;
+      const grid_volume &gv = s.chunks[chunk.chunk]->gv;
+      geom_box box = meep_geom::gv2box(gv.pad().surroundings());
+      box.low.x -= gv.inva; box.low.y -= gv.inva; box.low.z -= gv.inva;
+      box.high.x += gv.inva; box.high.y += gv.inva; box.high.z += gv.inva;
+      bool reached[2] = {superset, superset};
+      for (size_t k = 0; k < ir->images.size() && !(reached[0] && reached[1]); ++k) {
+        const MaterialIRGeometryImage &image = ir->images[k];
+        const MaterialIRMaterial &material =
+            ir->materials[size_t(ir->objects[image.object].material)];
+        if (!material.e_susceptibilities && !material.h_susceptibilities) continue;
+        geom_box ibox;
+        ibox.low = {image.low[0], image.low[1], image.low[2]};
+        ibox.high = {image.high[0], image.high[1], image.high[2]};
+        if (!boxes_intersect(ibox, box)) continue;
+        reached[0] = reached[0] || material.e_susceptibilities;
+        reached[1] = reached[1] || material.h_susceptibilities;
+      }
+      for (const MaterialIRSusceptibility &sus : ir->susceptibilities) {
+        const field_type ft = field_type(sus.field_type);
+        if (!reached[ft == E_stuff ? 0 : 1]) continue;
+        const uint64_t aux = uint64_t(sus.identity) * NUM_FIELD_TYPES + uint64_t(ft);
+        FOR_COMPONENTS(c) if (gv.has_field(c) && type(c) == ft) {
+          for (int d = 0; d < 5; ++d) {
+            /* the host allocates sigma[c][d] only along its components' directions */
+            bool own = superset;
+            FOR_COMPONENTS(c2)
+              own = own || (gv.has_field(c2) && type(c2) == ft &&
+                            int(component_direction(c2)) == d);
+            if (own) chunk.sigma_rows.push_back(material_ir_sigma_row_code(aux, int(c), d));
+          }
+        }
+      }
+      std::sort(chunk.sigma_rows.begin(), chunk.sigma_rows.end());
+    }
+  }
   for (int d = 0; d < 5; ++d) for (int side = 0; side < 2; ++side) {
     const meep_geom::cond_profile &profile = geps.cond[d][side];
     if (!profile.prof) continue;
@@ -1992,11 +2388,12 @@ std::shared_ptr<const void> capture_material_ir(const structure &s,
       }
       for (const MaterialIRSusceptibility &sus : ir->susceptibilities) {
         if (sus.field_type != type(c)) continue;
+        const uint64_t aux =
+            uint64_t(sus.identity) * NUM_FIELD_TYPES + uint64_t(sus.field_type);
         for (int d = 0; d < 5; ++d)
-          add_topology(chunk,
-                       {chunk.chunk, int(array_kind::sigma), int(c), d,
-                        uint64_t(sus.identity) * NUM_FIELD_TYPES + uint64_t(sus.field_type)},
-                       c, chunk.elements);
+          if (material_ir_has_sigma_row(chunk, aux, int(c), d))
+            add_topology(chunk, {chunk.chunk, int(array_kind::sigma), int(c), d, aux}, c,
+                         chunk.elements);
       }
     }
     for (int d = 0; d < 6; ++d) if (chunk.pml_elements[d]) {
@@ -2085,10 +2482,13 @@ std::shared_ptr<const void> capture_material_ir(const structure &s,
     retained_prism_indexes.reset();
     const char *env = std::getenv("MEEP_PRISM_INDEX");
     if (!(env && env[0] == '0')) {
-      retained_prism_indexes.reset(new PrismIndexSet{ir.get(), {}});
+      retained_prism_indexes.reset(new PrismIndexSet{ir.get(), {}, nullptr});
       retained_prism_indexes->by_object.resize(ir->objects.size());
       for (size_t k = 0; k < ir->objects.size(); ++k)
         retained_prism_indexes->by_object[k] = build_prism_index(ir->objects[k]);
+      const char *bins_env = std::getenv("MEEP_IMAGE_BINS");
+      if (!(bins_env && bins_env[0] == '0'))
+        retained_prism_indexes->bins = build_image_bins(*ir, s);
       active_prism_indexes.store(retained_prism_indexes.get(), std::memory_order_release);
     }
   }
@@ -2114,17 +2514,10 @@ std::shared_ptr<const void> capture_material_ir(const structure &s,
         IVEC_LOOP_ILOC(gv, here);
         const meep::volume evaluation = gv.dV(destination.offdiagonal ? here - shift1 : here, 1.0);
         const FrontObjectResult front = classify_front_object(ir_view, evaluation);
-        bool bulk = false;
-        MaterialIRPatchReason reason = MaterialIRPatchReason::unsupported_analytic_shape;
-        if (!front.ambiguous &&
-            material_records_equal(ir_view, front.front, front.behind))
-          bulk = true;
-        else if (!front.ambiguous &&
-                 (ir_material_is_metal(ir_view.materials[front.front], type(c)) ||
-                  ir_material_is_metal(ir_view.materials[front.behind], type(c))))
-          bulk = true;
-        else if (front.ambiguous)
-          reason = MaterialIRPatchReason::ambiguous_front;
+        const bool bulk = chi1inv_pixel_is_bulk(ir_view, front, evaluation, type(c));
+        const MaterialIRPatchReason reason = front.ambiguous
+                                                 ? MaterialIRPatchReason::ambiguous_front
+                                                 : MaterialIRPatchReason::unsupported_analytic_shape;
 
         vector3 normal = {0, 0, 0};
         double fill = 0.0;
@@ -2280,6 +2673,9 @@ std::shared_ptr<const void> capture_material_ir(const structure &s,
                   ir->analytic_interfaces.size(), ir->hybrid_patches.size());
   ir->signature = signature(*ir, false);
   ir->layout_signature = signature(*ir, true);
+  if (std::getenv("MEEP_SETUP_TIMING"))
+    master_printf("meep setup: ir signature=%016llx layout_signature=%016llx\n",
+                  (unsigned long long)ir->signature, (unsigned long long)ir->layout_signature);
   material_ir_setup_mark("ir capture signatures");
   skip_point_reclassification = true;
   try {
@@ -2316,11 +2712,13 @@ bool material_ir_material_at(const MaterialIR &ir, double x, double y, double z,
      conventions can differ, stay on the classic path. */
   geom_box box;
   box.low = box.high = vector3{x, y, z};
+  const double at[3] = {x, y, z};
+  const ImageSpan images = candidate_images(ir, indexes, at, at);
   uint32_t winner = std::numeric_limits<uint32_t>::max();
-  for (uint32_t active : ir.active_images) {
-    const int state = image_pixel_state(ir, *indexes, active, box);
+  for (const uint32_t *active = images.first; active != images.last; ++active) {
+    const int state = image_pixel_state(ir, *indexes, *active, box);
     if (state == 2) return false;
-    if (state == 1) { winner = active; break; }
+    if (state == 1) { winner = *active; break; }
   }
   PointObjectResult point = {std::numeric_limits<uint32_t>::max(),
                              std::numeric_limits<uint32_t>::max(), ir.default_material, 0};
@@ -2552,6 +2950,9 @@ static void validate_material_ir_contents(const MaterialIR &ir) {
   if (ir.contains_host_callback != reachable_host_callback ||
       ir.device_native_eligible != expected_native)
     throw std::invalid_argument("material IR callback eligibility is inconsistent");
+  std::vector<bool> referenced(ir.objects.size(), false);
+  for (const MaterialIRGeometryImage &image : ir.images)
+    if (image.object < referenced.size()) referenced[image.object] = true;
   for (size_t oi = 0; oi < ir.objects.size(); ++oi) {
     const MaterialIRObject &o = ir.objects[oi];
     if (o.kind < geometric_object::MESH || o.kind > geometric_object::CYLINDER ||
@@ -2559,9 +2960,7 @@ static void validate_material_ir_contents(const MaterialIR &ir) {
         o.source_identity != oi || o.leaf_ordinal != oi || o.root_identity >= ir.root_count ||
         !finite(o.vertices) || !finite(o.indices) || !finite(o.auxiliary))
       throw std::invalid_argument("material IR object record is invalid");
-    bool referenced_by_image = false;
-    for (const MaterialIRGeometryImage &image : ir.images)
-      referenced_by_image = referenced_by_image || image.object == oi;
+    const bool referenced_by_image = referenced[oi];
     for (int axis = 0; axis < 3; ++axis) {
       if (!std::isfinite(o.parent_shift[axis]))
         throw std::invalid_argument("material IR object parent shift is invalid");
@@ -2781,6 +3180,10 @@ static void validate_material_ir_contents(const MaterialIR &ir) {
                                       ir.captured_volume[5]}};
   if (ir.images.size() > size_t(std::numeric_limits<int>::max()))
     throw std::invalid_argument("material IR geometry image count is invalid");
+  std::vector<std::vector<uint32_t> > objects_by_root(ir.root_count);
+  for (uint32_t object_index = 0; object_index < ir.objects.size(); ++object_index)
+    if (ir.objects[object_index].root_identity < ir.root_count)
+      objects_by_root[ir.objects[object_index].root_identity].push_back(object_index);
   size_t expected_image = 0;
   for (int root = int(ir.root_count) - 1; root >= 0; --root) {
     if (expected_image > ir.images.size())
@@ -2788,9 +3191,8 @@ static void validate_material_ir_contents(const MaterialIR &ir) {
     const int precedence = int(ir.images.size() - expected_image);
     for_periodic_images(ir, [&](const int periodic[3], vector3 periodic_shift) {
       size_t stored = 0;
-      for (uint32_t object_index = 0; object_index < ir.objects.size(); ++object_index) {
+      for (uint32_t object_index : objects_by_root[root]) {
         const MaterialIRObject &object = ir.objects[object_index];
-        if (object.root_identity != uint32_t(root)) continue;
         geom_box box = {{object.low[0], object.low[1], object.low[2]},
                         {object.high[0], object.high[1], object.high[2]}};
         const vector3 shift = {object.parent_shift[0] + periodic_shift.x,
@@ -3076,10 +3478,11 @@ static void validate_material_ir_contents(const MaterialIR &ir) {
       }
       for (const MaterialIRSusceptibility &sus : ir.susceptibilities) {
         if (sus.field_type != type(c)) continue;
+        const uint64_t aux =
+            uint64_t(sus.identity) * NUM_FIELD_TYPES + uint64_t(sus.field_type);
         for (int d = 0; d < 5; ++d)
-          expected_keys.insert(
-              {chunk.chunk, int(array_kind::sigma), int(c), d,
-               uint64_t(sus.identity) * NUM_FIELD_TYPES + uint64_t(sus.field_type)});
+          if (material_ir_has_sigma_row(chunk, aux, int(c), d))
+            expected_keys.insert({chunk.chunk, int(array_kind::sigma), int(c), d, aux});
       }
     }
     for (int d = 0; d < 6; ++d) if (chunk.pml_elements[d]) {
@@ -3163,14 +3566,7 @@ static void validate_material_ir_contents(const MaterialIR &ir) {
       for (uint64_t point = span.first_point; point < span.first_point + span.count; ++point) {
         const meep::volume evaluation = destination_evaluation_volume(ir, destination, point);
         const FrontObjectResult front = classify_front_object(ir, evaluation);
-        const bool expected_bulk =
-            !front.ambiguous &&
-            (material_records_equal(ir, front.front, front.behind) ||
-             ir_material_is_metal(ir.materials[front.front],
-                                  type(component(destination.component))) ||
-             ir_material_is_metal(ir.materials[front.behind],
-                                  type(component(destination.component))));
-        if (!expected_bulk)
+        if (!chi1inv_pixel_is_bulk(ir, front, evaluation, type(component(destination.component))))
           throw std::invalid_argument("material IR bulk span classification is stale");
       }
     previous_destination = span.destination;
@@ -3259,10 +3655,7 @@ static void validate_material_ir_contents(const MaterialIR &ir) {
         front.ambiguous != patch.ambiguous || front.variable_material != patch.variable_material ||
         front.variable_causes != patch.variable_causes)
       throw std::invalid_argument("material IR hybrid patch classification is stale");
-    if (!front.ambiguous &&
-        (material_records_equal(ir, front.front, front.behind) ||
-         ir_material_is_metal(ir.materials[front.front], type(component(destination.component))) ||
-         ir_material_is_metal(ir.materials[front.behind], type(component(destination.component)))))
+    if (chi1inv_pixel_is_bulk(ir, front, evaluation, type(component(destination.component))))
       throw std::invalid_argument("material IR hybrid patch should be bulk work");
     vector3 analytic_normal = {0, 0, 0};
     double analytic_fill = 0.0;
@@ -3501,6 +3894,7 @@ bool material_ir_equal(const MaterialIR &a, const MaterialIR &b) {
           return false;
       }
     for (int d = 0; d < 6; ++d) if (x.pml_elements[d] != y.pml_elements[d]) return false;
+    if (x.sigma_rows != y.sigma_rows) return false;
   }
   for (size_t i = 0; i < a.absorbers.size(); ++i) {
     const MaterialIRPml &x = a.absorbers[i], &y = b.absorbers[i];

@@ -4,6 +4,7 @@
 #define MEEP_BACKEND_MATERIAL_IR_HPP
 
 #include <stdint.h>
+#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -249,7 +250,24 @@ struct MaterialIRChunk {
   int loop_end[NUM_FIELD_COMPONENTS][3];
   size_t loop_count[NUM_FIELD_COMPONENTS];
   size_t pml_elements[6];
+  /* Susceptibility sigma rows this chunk carries, sorted, each
+     material_ir_sigma_row_code(aux, component, direction).  Only the rows the
+     host allocated (structure_chunk::add_susceptibility frees trivial ones), so
+     a chunk the medium does not reach has none; otherwise every chunk would
+     reserve (components x 5 directions x susceptibilities) device rows that
+     classification later elides.  MEEP_GPU_SIGMA_SUPERSET=1 restores the full
+     superset. */
+  std::vector<uint64_t> sigma_rows;
 };
+
+inline uint64_t material_ir_sigma_row_code(uint64_t aux, int c, int d) {
+  return (aux * NUM_FIELD_COMPONENTS + uint64_t(c)) * 5 + uint64_t(d);
+}
+
+inline bool material_ir_has_sigma_row(const MaterialIRChunk &chunk, uint64_t aux, int c, int d) {
+  return std::binary_search(chunk.sigma_rows.begin(), chunk.sigma_rows.end(),
+                            material_ir_sigma_row_code(aux, c, d));
+}
 
 struct MaterialIR {
   uint32_t version;

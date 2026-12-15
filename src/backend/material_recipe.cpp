@@ -433,6 +433,7 @@ uint64_t compact_material_ir_bytes(const MaterialIR &ir) {
     add_compact_bytes(total, NUM_FIELD_COMPONENTS * 3, sizeof(c.loop_end[0][0]));
     add_compact_bytes(total, NUM_FIELD_COMPONENTS, sizeof(c.loop_count[0]));
     add_compact_bytes(total, 6, sizeof(c.pml_elements[0]));
+    add_compact_bytes(total, c.sigma_rows.size(), sizeof(uint64_t));
   }
   for (const MaterialIRPml &p : ir.absorbers) {
     ADD_SCALAR(p.direction);

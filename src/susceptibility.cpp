@@ -26,6 +26,7 @@
    array.  The meep::fields class is responsible for allocating P and
    sigma and passing them to susceptibility::update_P. */
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include "meep.hpp"
@@ -83,6 +84,7 @@ bool susceptibility::needs_W_notowned(component c, realnum *W[NUM_FIELD_COMPONEN
 typedef struct {
   size_t sz_data;
   size_t ntot;
+  int zeroed; // payload is still calloc's zero pages (see init_internal_data)
   realnum *P[NUM_FIELD_COMPONENTS][2];
   realnum *P_prev[NUM_FIELD_COMPONENTS][2];
   realnum data[1];
@@ -97,9 +99,10 @@ void *lorentzian_susceptibility::new_internal_data(realnum *W[NUM_FIELD_COMPONEN
     if (needs_P(c, cmp, W)) num += 2 * gv.ntot();
   }
   size_t sz = sizeof(lorentzian_data) + sizeof(realnum) * (num - 1);
-  lorentzian_data *d = (lorentzian_data *)malloc(sz);
+  lorentzian_data *d = (lorentzian_data *)calloc(1, sz);
   if (d == NULL) meep::abort("%s:%i:out of memory(%lu)", __FILE__, __LINE__, sz);
   d->sz_data = sz;
+  d->zeroed = 1;
   return (void *)d;
 }
 
@@ -108,7 +111,8 @@ void lorentzian_susceptibility::init_internal_data(realnum *W[NUM_FIELD_COMPONEN
   (void)dt; // unused
   lorentzian_data *d = (lorentzian_data *)data;
   size_t sz_data = d->sz_data;
-  memset(d, 0, sz_data);
+  // A fresh block is already zero; clearing it again would commit every page.
+  memset(d, 0, d->zeroed ? offsetof(lorentzian_data, data) : sz_data);
   d->sz_data = sz_data;
   size_t ntot = d->ntot = gv.ntot();
   realnum *P = d->data;
@@ -128,6 +132,7 @@ void *lorentzian_susceptibility::copy_internal_data(void *data) const {
   if (!d) return 0;
   lorentzian_data *dnew = (lorentzian_data *)malloc(d->sz_data);
   memcpy(dnew, d, d->sz_data);
+  dnew->zeroed = 0;
   size_t ntot = d->ntot;
   realnum *P = dnew->data;
   realnum *P_prev = dnew->data + ntot;
@@ -359,6 +364,7 @@ gyrotropic_susceptibility::gyrotropic_susceptibility(const vec &bias, realnum om
 typedef struct {
   size_t sz_data;
   size_t ntot;
+  int zeroed; // payload is still calloc's zero pages (see init_internal_data)
   realnum *P[NUM_FIELD_COMPONENTS][2][3];
   realnum *P_prev[NUM_FIELD_COMPONENTS][2][3];
   realnum data[1];
@@ -371,9 +377,15 @@ void *gyrotropic_susceptibility::new_internal_data(realnum *W[NUM_FIELD_COMPONEN
     if (needs_P(c, cmp, W)) num += 6 * gv.ntot();
   }
   size_t sz = sizeof(gyrotropy_data) + sizeof(realnum) * (num - 1);
-  gyrotropy_data *d = (gyrotropy_data *)malloc(sz);
+  /* calloc, not malloc + memset: a large block comes straight from mmap, so
+     its zero pages cost no memory until written.  Under a GPU backend the
+     polarization is stepped on the device and this host mirror is only read
+     (zeros) for the upload, so it never is -- 6 arrays per component and
+     susceptibility over the plasma's chunk, GBs at production sizes. */
+  gyrotropy_data *d = (gyrotropy_data *)calloc(1, sz);
   if (d == NULL) meep::abort("%s:%i:out of memory(%lu)", __FILE__, __LINE__, sz);
   d->sz_data = sz;
+  d->zeroed = 1;
   return (void *)d;
 }
 
@@ -382,7 +394,8 @@ void gyrotropic_susceptibility::init_internal_data(realnum *W[NUM_FIELD_COMPONEN
   (void)dt; // unused
   gyrotropy_data *d = (gyrotropy_data *)data;
   size_t sz_data = d->sz_data;
-  memset(d, 0, sz_data);
+  // A fresh block is already zero; clearing it again would commit every page.
+  memset(d, 0, d->zeroed ? offsetof(gyrotropy_data, data) : sz_data);
   d->sz_data = sz_data;
   d->ntot = gv.ntot();
   realnum *p = d->data;
@@ -403,6 +416,7 @@ void *gyrotropic_susceptibility::copy_internal_data(void *data) const {
   if (!d) return 0;
   gyrotropy_data *dnew = (gyrotropy_data *)malloc(d->sz_data);
   memcpy(dnew, d, d->sz_data);
+  dnew->zeroed = 0;
   realnum *p = dnew->data;
   FOR_COMPONENTS(c) DOCMP2 {
     if (d->P[c][cmp][0]) {

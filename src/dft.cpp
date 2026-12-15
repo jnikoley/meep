@@ -1235,7 +1235,9 @@ dft_fields::dft_fields(dft_chunk *chunks_, const double *freq_, size_t Nfreq, co
     freq[i] = freq_[i];
 }
 
-void dft_fields::scale_dfts(complex<double> scale) { chunks->scale_dft(scale); }
+void dft_fields::scale_dfts(complex<double> scale) {
+  if (chunks) chunks->scale_dft(scale); // NULL on a rank the volume does not reach
+}
 
 void dft_fields::capture_adjoint_snapshot(dft_fields *second, dft_fields *third) {
   std::vector<dft_fields *> monitors;

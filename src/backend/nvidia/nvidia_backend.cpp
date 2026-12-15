@@ -610,6 +610,7 @@ struct NvidiaInitializationUpload {
     size_t bytes;
   };
   std::vector<Range> ranges;
+  bool zero; // host array all zero: a device memset, nothing staged
 };
 
 struct NvidiaMaterialClassificationRow {
@@ -764,6 +765,9 @@ public:
   size_t prepared_result_staging_offset_;
   size_t prepared_callback_scratch_offset_;
   std::vector<NvidiaInitializationUpload> initialization_uploads_;
+  /* Per plan array, fixed at create_state: its first upload is a memset
+     (zero_initial_uploads).  The staging was sized without them. */
+  std::vector<char> initial_zero_uploads_;
   std::vector<NvidiaMaterialClassificationRow> material_classification_rows_;
   nvidia::device_buffer material_classification_status_;
   nvidia::device_buffer material_classification_result_;
@@ -4845,6 +4849,7 @@ namespace {
 void preflight_native_table_ir(const MaterialIR &ir);
 void preflight_geometry_ir(const MaterialIR &ir);
 size_t exact_material_compact_input_bytes(const MaterialIR &ir);
+size_t geometry_value_tables(const MaterialIR &ir, std::vector<size_t> &table_of);
 
 std::vector<std::pair<StorageKey, size_t> >
 logical_material_classification_rows(const MaterialRecipe &recipe) {
@@ -5023,6 +5028,27 @@ void NvidiaBackend::preflight_initialization(const InitializationPlan &initializ
   pending_initialization_reserve_bytes_ = compact_bytes + fixed_bytes;
   pending_initialization_compact_bytes_ = compact_bytes;
   pending_initialization_reserve_valid_ = true;
+  if (getenv("MEEP_GPU_MEMORY_REPORT") && am_master()) {
+    std::vector<size_t> table_of;
+    const size_t value_tables = geometry_value_tables(ir, table_of);
+    size_t status_bytes = 0;
+    for (const std::pair<StorageKey, size_t> &row : pending_initialization_classification_rows_)
+      status_bytes += row.second;
+    fprintf(stderr,
+            "meep gpu memory: reserve compact %.3f GB = value tables %zu (of %zu destinations) "
+            "x %zu materials x %zu B (%.3f GB) + %zu analytic jobs (%.3f GB) + %zu hybrid patches "
+            "(%.3f GB) + %zu objects / %zu images; classification status %zu rows, %.3f GB\n",
+            compact_bytes / 1e9, value_tables, ir.destinations.size(), ir.materials.size(),
+            sizeof(nvidia::geometry_value_record),
+            double(value_tables) * ir.materials.size() *
+                sizeof(nvidia::geometry_value_record) / 1e9,
+            ir.analytic_interfaces.size(),
+            double(ir.analytic_interfaces.size()) * sizeof(nvidia::geometry_analytic_record) / 1e9,
+            ir.hybrid_patches.size(),
+            double(ir.hybrid_patches.size()) * sizeof(nvidia::geometry_patch_record) / 1e9,
+            ir.objects.size(), ir.active_images.size(),
+            pending_initialization_classification_rows_.size(), status_bytes / 1e9);
+  }
 }
 
 void NvidiaBackend::validate_host_custom_rebuild() {
@@ -5563,6 +5589,33 @@ void size_material_medium(MaterialCompactSizer &compact, const OwnedMediumView &
         susceptibility_count, "sizing packed material susceptibility records");
 }
 
+/* A destination's value table (one geometry_value_record per material)
+   depends on what it fills -- property, component, tensor row/column and, for
+   sigma, the susceptibility -- not on its chunk, so destinations that differ
+   only by chunk share one table.  With many chunks and many distinct
+   materials (one per plasma shell) the per-destination tables were most of
+   the device initialization reserve.  Returns the table count and, per
+   destination, its table. */
+size_t geometry_value_tables(const MaterialIR &ir, std::vector<size_t> &table_of) {
+  typedef std::tuple<int, int, int, uint64_t, uint32_t, int, int, bool> Signature;
+  std::map<Signature, size_t> tables;
+  table_of.assign(ir.destinations.size(), 0);
+  for (size_t i = 0; i < ir.destinations.size(); ++i) {
+    const MaterialIRDestination &d = ir.destinations[i];
+    const Signature key(d.key.kind, d.key.component_, d.key.cmp, d.key.aux,
+                        uint32_t(d.property), d.tensor_direction, d.tensor_column,
+                        d.offdiagonal);
+    const std::map<Signature, size_t>::const_iterator found = tables.find(key);
+    if (found != tables.end())
+      table_of[i] = found->second;
+    else {
+      table_of[i] = tables.size();
+      tables[key] = table_of[i];
+    }
+  }
+  return tables.size();
+}
+
 size_t exact_material_compact_input_bytes(const MaterialIR &ir) {
   MaterialCompactSizer compact;
   if (ir.topology.empty()) return 0;
@@ -5625,7 +5678,9 @@ size_t exact_material_compact_input_bytes(const MaterialIR &ir) {
         compact.append_doubles(ir.materials[material].samples.size(),
                                "sizing packed geometry material samples");
 
-    for (size_t destination = 0; destination < ir.destinations.size(); ++destination)
+    std::vector<size_t> table_of;
+    const size_t tables = geometry_value_tables(ir, table_of);
+    for (size_t table = 0; table < tables; ++table)
       compact.append_records<nvidia::geometry_value_record>(
           ir.materials.size(), "sizing packed geometry material values");
 
@@ -6670,8 +6725,16 @@ void compile_material_geometry(const MaterialIR &ir, NvidiaBackendState &state, 
     }
 
   std::vector<size_t> value_offsets(ir.destinations.size(), 0);
+  std::vector<size_t> table_of;
+  std::vector<size_t> table_offsets(geometry_value_tables(ir, table_of),
+                                    std::numeric_limits<size_t>::max());
   for (size_t destination_index = 0; destination_index < ir.destinations.size();
        ++destination_index) {
+    size_t &table_offset = table_offsets[table_of[destination_index]];
+    if (table_offset != std::numeric_limits<size_t>::max()) {
+      value_offsets[destination_index] = table_offset;
+      continue;
+    }
     std::vector<nvidia::geometry_value_record> values;
     values.reserve(ir.materials.size());
     for (uint32_t material = 0; material < ir.materials.size(); ++material) {
@@ -6685,7 +6748,7 @@ void compile_material_geometry(const MaterialIR &ir, NvidiaBackendState &state, 
         values.push_back(unused);
       }
     }
-    value_offsets[destination_index] =
+    value_offsets[destination_index] = table_offset =
         compact.append_records(values, "packing geometry material values");
     compact.geometry_value_bytes = material_checked_add(
         compact.geometry_value_bytes,
@@ -7742,19 +7805,72 @@ void bind_material_classification(NvidiaBackendState &state) {
     launch.common.classification = status_for_destination(launch.common.destination);
 }
 
+/* The first initialization uploads every field, polarization and DFT array
+   from its host mirror through one pinned staging buffer, and at that point
+   almost all of them are zero: a fresh simulation's state.  Those uploads are
+   device memsets instead, so they take no staging -- which would otherwise be
+   as large as all of them together, e.g. 3.4 of the 3.8 GB at r = 1.3 with 16
+   gyrotropic susceptibilities, locked host memory for the whole run.  A
+   nonzero array (restored state, a field set before the first step) is still
+   staged.  MEEP_ZERO_UPLOAD=0 stages everything, as before. */
+bool zero_upload_enabled() {
+  static const bool enabled = [] {
+    const char *e = std::getenv("MEEP_ZERO_UPLOAD");
+    return !(e && e[0] == '0');
+  }();
+  return enabled;
+}
+
+bool host_array_is_zero(const CpuArrayCatalog &catalog, const ArraySpec &spec) {
+  const void *source = catalog.resolve_untyped(spec.id);
+  if (!source) return false;
+  const size_t bytes =
+      checked_product(spec.elements, host_element_bytes(spec.element_type), "scanning host data");
+  const unsigned char *p = static_cast<const unsigned char *>(source);
+  size_t i = 0;
+  for (uint64_t word; i + sizeof(word) <= bytes; i += sizeof(word)) {
+    memcpy(&word, p + i, sizeof(word));
+    if (word) return false; // bitwise, so -0.0 is staged too
+  }
+  for (; i < bytes; ++i)
+    if (p[i]) return false;
+  return true;
+}
+
+std::vector<char> zero_initial_uploads(const StoragePlan &plan, const CpuArrayCatalog *catalog) {
+  std::vector<char> zero(plan.arrays.size(), 0);
+  if (!catalog || !zero_upload_enabled()) return zero;
+  for (size_t i = 0; i < plan.arrays.size() && i < catalog->size(); ++i) {
+    const ArraySpec &spec = plan.arrays[i];
+    if (is_valid(spec.alias_of) || spec.role == array_role::material) continue;
+    const ArraySpec &host = catalog->spec(ArrayId{uint32_t(i)});
+    if (host.id != spec.id || host.role != spec.role || host.element_type != spec.element_type ||
+        host.elements != spec.elements)
+      continue;
+    zero[i] = host_array_is_zero(*catalog, host);
+  }
+  return zero;
+}
+
 size_t exact_initialization_staging_bytes(const StoragePlan &plan,
                                           MaterialRecipeDisposition route,
                                           size_t compact_input_bytes,
                                           size_t callback_scratch_bytes,
                                           size_t material_status_bytes,
-                                          size_t material_rows) {
+                                          size_t material_rows,
+                                          const std::vector<char> &zero_uploads) {
   size_t bytes = 0;
   size_t descriptors = 0;
   const bool native_material = route == MaterialRecipeDisposition::device_native ||
                                route == MaterialRecipeDisposition::hybrid_interface;
-  for (const ArraySpec &spec : plan.arrays) {
+  for (size_t i = 0; i < plan.arrays.size(); ++i) {
+    const ArraySpec &spec = plan.arrays[i];
     if (is_valid(spec.alias_of) || (native_material && spec.role == array_role::material))
       continue;
+    if (i < zero_uploads.size() && zero_uploads[i]) {
+      ++descriptors; // a memset still has an upload descriptor
+      continue;
+    }
     const size_t array_bytes = storage_bytes(spec);
     bytes = material_checked_add(bytes, array_bytes,
                                  "sizing NVIDIA initialization staging");
@@ -7840,10 +7956,11 @@ BackendState *NvidiaBackend::create_state(const StoragePlan &plan) {
     const MaterialRecipeDisposition route = pending_initialization_reserve_valid_
                                                 ? pending_initialization_route_
                                                 : MaterialRecipeDisposition::host_reference;
+    std::vector<char> zero_uploads = zero_initial_uploads(device_plan, f_.array_catalog);
     const size_t staging_bytes = exact_initialization_staging_bytes(
         device_plan, route, compact_input_bytes,
         pending_initialization_reserve_valid_ ? pending_initialization_scratch_bytes_ : 0,
-        classification_status_bytes, material_rows);
+        classification_status_bytes, material_rows, zero_uploads);
     if (device_reserve_bytes >
         std::numeric_limits<size_t>::max() - layout.total_reserved_bytes())
       throw std::overflow_error("NVIDIA initialization peak-memory admission overflows");
@@ -7851,6 +7968,30 @@ BackendState *NvidiaBackend::create_state(const StoragePlan &plan) {
     if (staging_bytes > std::numeric_limits<size_t>::max() - device_peak)
       throw std::overflow_error("NVIDIA initialization staging peak overflows");
     const size_t combined_peak = device_peak + staging_bytes;
+    if (getenv("MEEP_GPU_MEMORY_REPORT") && am_master()) {
+      /* resident bytes by array kind and chunk (aliases excluded) */
+      std::map<std::pair<int, int>, size_t> by_kind_chunk;
+      std::map<int, size_t> by_kind;
+      for (size_t i = 0; i < device_plan.arrays.size(); ++i) {
+        const ArraySpec &spec = device_plan.arrays[i];
+        if (is_valid(spec.alias_of)) continue;
+        const size_t b = storage_bytes(spec);
+        by_kind[device_plan.keys[i].kind] += b;
+        by_kind_chunk[std::make_pair(device_plan.keys[i].kind, device_plan.keys[i].chunk)] += b;
+      }
+      fprintf(stderr, "meep gpu memory: resident %.3f GB (arena), reserve %.3f GB, "
+                      "pinned staging %.3f GB\n",
+              layout.total_reserved_bytes() / 1e9, device_reserve_bytes / 1e9,
+              staging_bytes / 1e9);
+      for (const auto &kv : by_kind) {
+        fprintf(stderr, "meep gpu memory:   %-22s %8.3f GB  [",
+                array_kind_name(array_kind(kv.first)), kv.second / 1e9);
+        for (const auto &kc : by_kind_chunk)
+          if (kc.first.first == kv.first)
+            fprintf(stderr, " c%d:%.3f", kc.first.second, kc.second / 1e9);
+        fprintf(stderr, " ]\n");
+      }
+    }
     const size_t physical_free = nvidia::free_memory_for_device(device_);
     const size_t test_budget = nvidia::testing::initialization_memory_budget_for_testing();
     if (device_peak > physical_free || combined_peak > test_budget) {
@@ -7867,6 +8008,7 @@ BackendState *NvidiaBackend::create_state(const StoragePlan &plan) {
                                        device_reserve_bytes, compact_input_bytes,
                                        staging_bytes,
                                        pending_initialization_classification_rows_));
+    state->initial_zero_uploads_ = std::move(zero_uploads);
   }
   catch (const std::exception &error) {
     local_error = error.what();
@@ -7974,9 +8116,15 @@ void NvidiaBackend::prepare_initialization(const InitializationPlan &initializat
       continue;
     if (native_material && device_spec.role == array_role::material) continue;
     const size_t bytes = storage_bytes(device_spec);
+    /* Only the first initialization, whose staging create_state sized: a
+       refresh stages everything (and grows the staging below). */
+    const bool zero = !state.initialized_ && device_spec.role != array_role::material &&
+                      i < state.initial_zero_uploads_.size() && state.initial_zero_uploads_[i];
+    if (zero && !host_array_is_zero(catalog, catalog.spec(ArrayId{uint32_t(i)})))
+      throw std::logic_error("NVIDIA zero initial upload changed after admission");
     NvidiaInitializationUpload upload = {
         device_spec.id.value, bytes, cursor, size_t(-1),
-        device_spec.role == array_role::material, {}};
+        device_spec.role == array_role::material, {}, zero};
     if (!initialization.regional || regional_operation->second->point_spans.empty())
       upload.ranges.push_back(NvidiaInitializationUpload::Range{0, bytes});
     else {
@@ -8009,7 +8157,8 @@ void NvidiaBackend::prepare_initialization(const InitializationPlan &initializat
       if (upload.ranges.empty()) continue;
     }
     state.initialization_uploads_.push_back(upload);
-    cursor = material_checked_add(cursor, bytes, "laying out NVIDIA initialization uploads");
+    if (!zero)
+      cursor = material_checked_add(cursor, bytes, "laying out NVIDIA initialization uploads");
   }
   state.prepared_compact_staging_offset_ = cursor;
   cursor = material_checked_add(cursor, compact_inputs.bytes.size(),
@@ -8049,6 +8198,12 @@ void NvidiaBackend::prepare_initialization(const InitializationPlan &initializat
                                sizeof(NvidiaInitializationUpload),
                                "laying out NVIDIA initialization descriptors"),
       "laying out NVIDIA initialization descriptors");
+  if (state.initialized_ && !initialization.regional &&
+      cursor > state.initialization_staging_bytes_) {
+    // a full refresh stages what the first initialization zero-filled
+    state.ensure_staging(cursor);
+    state.initialization_staging_bytes_ = cursor;
+  }
   if ((!initialization.regional && cursor != state.initialization_staging_bytes_) ||
       cursor > state.initialization_staging_bytes_ ||
       state.staging_.size() != state.initialization_staging_bytes_)
@@ -8059,6 +8214,7 @@ void NvidiaBackend::prepare_initialization(const InitializationPlan &initializat
   for (const NvidiaInitializationUpload &upload : state.initialization_uploads_) {
     const ArraySpec &spec = state.plan_.arrays[upload.allocation];
     if (!upload.material) {
+      if (upload.zero) continue;
       const void *source = catalog.resolve_untyped(spec.id);
       if (!source) throw std::logic_error("CPU catalog contains a null canonical allocation");
       host_to_storage(staging + upload.staging_offset, source, spec, spec.elements);
@@ -8358,6 +8514,12 @@ void NvidiaBackend::initialize(const InitializationPlan &initialization, Backend
           nvidia::host_to_device_copy_kind::general);
 
     for (const NvidiaInitializationUpload &upload : state.initialization_uploads_) {
+      if (upload.zero) {
+        for (const NvidiaInitializationUpload::Range &range : upload.ranges)
+          state.arenas_->fill_async(upload.allocation, range.offset, 0, range.bytes,
+                                    *state.transfer_);
+        continue;
+      }
       const nvidia::host_to_device_copy_kind copy_kind =
           !upload.material
               ? nvidia::host_to_device_copy_kind::general
@@ -9563,7 +9725,10 @@ Executable *NvidiaBackend::compile(const StepPlan &plan, BackendState &raw_state
                                       susceptibility_kind_name(d.kind));
         if (d.kind == SusceptibilityKind::lorentzian && d.lorentzian_states.empty())
           throw std::invalid_argument("NVIDIA Lorentzian descriptor has no resident state");
-        if (d.kind == SusceptibilityKind::gyrotropic && d.gyrotropic_states.empty())
+        /* A chunk the medium does not reach publishes an empty layout (no
+           component needs P there): it is inert, like the host update_P. */
+        if (d.kind == SusceptibilityKind::gyrotropic && d.gyrotropic_states.empty() &&
+            !d.internal_arrays.empty())
           throw std::invalid_argument("NVIDIA gyrotropic descriptor has no resident state");
         if (d.kind == SusceptibilityKind::multilevel && !d.has_internal_state)
           throw std::invalid_argument("NVIDIA multilevel descriptor has no resident state");

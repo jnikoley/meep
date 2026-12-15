@@ -329,7 +329,8 @@ bool is_medium(void *md, medium_struct **m) { return is_medium((material_type)md
 
 bool is_metal(meep::field_type ft, const material_type *material) {
   material_data *md = *material;
-  if (ft == meep::E_stuff) switch (md->which_subclass) {
+  // D_stuff is electric too: material IR capture averages chi1inv rows keyed by D
+  if (ft == meep::E_stuff || ft == meep::D_stuff) switch (md->which_subclass) {
       case material_data::MEDIUM:
       case material_data::MATERIAL_GRID:
         return (md->medium.epsilon_diag.x < 0 || md->medium.epsilon_diag.y < 0 ||
