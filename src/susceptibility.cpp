@@ -367,6 +367,8 @@ typedef struct {
   int zeroed; // payload is still calloc's zero pages (see init_internal_data)
   realnum *P[NUM_FIELD_COMPONENTS][2][3];
   realnum *P_prev[NUM_FIELD_COMPONENTS][2][3];
+  // gyrotropic_field_susceptibility only: its coefficient rows, after P (else NULL)
+  realnum *coef[NUM_FIELD_COMPONENTS][GYRO_FIELD_NUM_ROWS];
   realnum data[1];
 } gyrotropy_data;
 
@@ -701,6 +703,80 @@ void gyrotropic_field_susceptibility::clear_rows(component c) {
 }
 
 void gyrotropic_field_susceptibility::clear_rows() { FOR_COMPONENTS(c) clear_rows(c); }
+
+/* Internal data: gyrotropic_susceptibility's P/P_prev block (6 ntot per
+   (c, cmp) that needs P), then GYRO_FIELD_NUM_ROWS ntot per component c that
+   needs P (keyed to cmp 0: both cmps share one bias and damping). */
+void *gyrotropic_field_susceptibility::new_internal_data(realnum *W[NUM_FIELD_COMPONENTS][2],
+                                                         const grid_volume &gv) const {
+  const size_t ntot = gv.ntot();
+  size_t num = 0;
+  FOR_COMPONENTS(c) {
+    DOCMP2 if (needs_P(c, cmp, W)) num += 6 * ntot;
+    if (needs_P(c, 0, W)) num += GYRO_FIELD_NUM_ROWS * ntot;
+  }
+  const size_t sz = sizeof(gyrotropy_data) + sizeof(realnum) * (num ? num - 1 : 0);
+  // calloc: see gyrotropic_susceptibility::new_internal_data
+  gyrotropy_data *d = (gyrotropy_data *)calloc(1, sz);
+  if (d == NULL) meep::abort("%s:%i:out of memory(%lu)", __FILE__, __LINE__, sz);
+  d->sz_data = sz;
+  d->zeroed = 1;
+  return (void *)d;
+}
+
+void gyrotropic_field_susceptibility::init_internal_data(realnum *W[NUM_FIELD_COMPONENTS][2],
+                                                         realnum dt, const grid_volume &gv,
+                                                         void *data) const {
+  gyrotropic_susceptibility::init_internal_data(W, dt, gv, data); // P, P_prev; coef = NULL
+  gyrotropy_data *d = (gyrotropy_data *)data;
+  realnum *p = d->data;
+  FOR_COMPONENTS(c) DOCMP2 if (d->P[c][cmp][X]) p += 6 * d->ntot;
+  FOR_COMPONENTS(c) {
+    if (!d->P[c][0][X]) continue;
+    for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k) {
+      if (!coef[c][k])
+        meep::abort("gyrotropic_field_susceptibility: sigma without coefficient rows\n");
+      d->coef[c][k] = p;
+      memcpy(p, coef[c][k], d->ntot * sizeof(realnum));
+      p += d->ntot;
+    }
+  }
+  if ((char *)p > (char *)d + d->sz_data)
+    meep::abort("gyrotropic_field_susceptibility: internal data overflow\n");
+}
+
+void *gyrotropic_field_susceptibility::copy_internal_data(void *data) const {
+  gyrotropy_data *d = (gyrotropy_data *)data;
+  if (!d) return 0;
+  gyrotropy_data *dnew = (gyrotropy_data *)gyrotropic_susceptibility::copy_internal_data(data);
+  FOR_COMPONENTS(c) for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k) {
+      dnew->coef[c][k] = d->coef[c][k] ? dnew->data + (d->coef[c][k] - d->data) : NULL;
+    }
+  return (void *)dnew;
+}
+
+bool gyrotropic_field_susceptibility::internal_layout(std::vector<InternalArrayLayout> &out,
+                                                      const grid_volume &gv,
+                                                      void *P_internal_data) const {
+  if (!gyrotropic_susceptibility::internal_layout(out, gv, P_internal_data)) return false;
+  if (!P_internal_data) return true;
+  gyrotropy_data *d = (gyrotropy_data *)P_internal_data;
+  const realnum *base = (const realnum *)P_internal_data;
+  static const char *names[GYRO_FIELD_NUM_ROWS] = {"b_x", "b_y", "b_z", "gamma_perp",
+                                                   "gamma_par"};
+  FOR_COMPONENTS(c) for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k) {
+      if (!d->coef[c][k]) continue;
+      InternalArrayLayout row;
+      row.name = names[k];
+      row.element_type = InternalArrayLayout::realnum_value;
+      row.offset_elements = size_t(d->coef[c][k] - base);
+      row.elements = gv.ntot();
+      row.c = c;
+      row.cmp = 0;
+      out.push_back(row);
+    }
+  return true;
+}
 
 /* Per-point version of gyrotropic_susceptibility::update_P (Drude/Lorentzian).
    In the local frame (d0, d1, d2) of the component being updated, a cyclic

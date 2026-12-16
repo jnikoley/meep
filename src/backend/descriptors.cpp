@@ -209,6 +209,7 @@ const char *susceptibility_kind_name(SusceptibilityKind k) {
     case SusceptibilityKind::gyrotropic: return "gyrotropic";
     case SusceptibilityKind::multilevel: return "multilevel";
     case SusceptibilityKind::host_custom: return "host_custom";
+    case SusceptibilityKind::gyrotropic_field: return "gyrotropic_field";
   }
   return "?";
 }
@@ -779,6 +780,8 @@ SusceptibilityKind classify_susceptibility(const susceptibility *s) {
   if (typeid(*s) == typeid(noisy_lorentzian_susceptibility))
     return SusceptibilityKind::noisy_lorentzian;
   if (typeid(*s) == typeid(gyrotropic_susceptibility)) return SusceptibilityKind::gyrotropic;
+  if (typeid(*s) == typeid(gyrotropic_field_susceptibility))
+    return SusceptibilityKind::gyrotropic_field;
   if (typeid(*s) == typeid(multilevel_susceptibility)) return SusceptibilityKind::multilevel;
   if (typeid(*s) == typeid(lorentzian_susceptibility)) return SusceptibilityKind::lorentzian;
   return SusceptibilityKind::host_custom;
@@ -865,6 +868,15 @@ uint64_t susceptibility_chain_signature_impl(const susceptibility *head, bool po
         mix_word(uint64_t(p.model));
         for (int i = 0; i < 3; ++i)
           for (int j = 0; j < 3; ++j) mix_real(p.gyro_tensor[i][j]);
+        break;
+      }
+      case SusceptibilityKind::gyrotropic_field: {
+        /* The per-point bias and damping are spatial data, checkpointed with
+           P as published polarization rows; the object carries the rest. */
+        const gyrotropic_field_susceptibility &live =
+            static_cast<const gyrotropic_field_susceptibility &>(*current);
+        mix_real(live.get_omega_0());
+        mix_word(uint64_t(live.get_model()));
         break;
       }
       case SusceptibilityKind::multilevel: {
@@ -1000,26 +1012,29 @@ void build_lorentzian_state_arrays(fields &f, fields_chunk &fc, polarization_sta
   }
 }
 
+/* State rows are the first state_rows entries of the published layout (all of
+   it for gyrotropic; gyrotropic_field appends its coefficient rows). */
 void build_gyrotropic_state_arrays(fields &f, fields_chunk &fc, polarization_state *state,
-                                   PolarizationDescriptor &d) {
+                                   PolarizationDescriptor &d, size_t state_rows) {
   const size_t ntot = size_t(fc.gv.ntot());
   if (!state->data) return;
   if (!f.array_catalog)
     throw std::runtime_error("gyrotropic descriptor requires a prepared array catalog");
-  if (d.internal_arrays.size() % 6)
+  if (state_rows > d.internal_arrays.size() || state_rows % 6)
     throw std::runtime_error("gyrotropic internal layout has an incomplete state row");
 
   static const char *p_names[3] = {"P_x", "P_y", "P_z"};
   static const char *p_prev_names[3] = {"P_prev_x", "P_prev_y", "P_prev_z"};
   bool seen[NUM_FIELD_COMPONENTS][2] = {};
   realnum *base = static_cast<realnum *>(state->data);
-  for (size_t i = 0; i < d.internal_arrays.size(); i += 6) {
+  for (size_t i = 0; i < state_rows; i += 6) {
     const InternalArrayLayout &first = d.internal_arrays[i];
     if (int(first.c) < 0 || int(first.c) >= NUM_FIELD_COMPONENTS || first.cmp < 0 ||
         first.cmp > 1 || seen[int(first.c)][first.cmp])
       throw std::runtime_error("invalid gyrotropic state row");
 
     GyrotropicStateArrays arrays = {};
+    for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k) arrays.coef[k] = invalid_array();
     arrays.c = first.c;
     arrays.cmp = first.cmp;
     arrays.elements = ntot;
@@ -1073,6 +1088,65 @@ void build_gyrotropic_state_arrays(fields &f, fields_chunk &fc, polarization_sta
     if (seen[int(c)][cmp] && !state->s->needs_P(c, cmp, fc.f))
       throw std::runtime_error("gyrotropic state layout contains an unexpected component");
   }
+}
+
+/* gyrotropic_field: the gyrotropic P/P_prev rows, then GYRO_FIELD_NUM_ROWS
+   coefficient rows per component that has state, in gyrotropic_field_row
+   order and keyed to cmp 0. */
+void build_gyrotropic_field_state_arrays(fields &f, fields_chunk &fc, polarization_state *state,
+                                         PolarizationDescriptor &d) {
+  if (!state->data) return;
+  static const char *coef_names[GYRO_FIELD_NUM_ROWS] = {"b_x", "b_y", "b_z", "gamma_perp",
+                                                        "gamma_par"};
+  size_t state_rows = 0;
+  while (state_rows < d.internal_arrays.size() && d.internal_arrays[state_rows].name &&
+         d.internal_arrays[state_rows].name[0] == 'P')
+    ++state_rows;
+  build_gyrotropic_state_arrays(f, fc, state, d, state_rows);
+
+  const size_t ntot = size_t(fc.gv.ntot());
+  const size_t coef_rows = d.internal_arrays.size() - state_rows;
+  if (coef_rows % GYRO_FIELD_NUM_ROWS)
+    throw std::runtime_error("gyrotropic_field layout has an incomplete coefficient row set");
+  realnum *base = static_cast<realnum *>(state->data);
+  bool bound[NUM_FIELD_COMPONENTS] = {};
+  for (size_t i = state_rows; i < d.internal_arrays.size(); i += GYRO_FIELD_NUM_ROWS) {
+    const component c = d.internal_arrays[i].c;
+    if (int(c) < 0 || int(c) >= NUM_FIELD_COMPONENTS || bound[int(c)])
+      throw std::runtime_error("invalid gyrotropic_field coefficient row");
+    ArrayId ids[GYRO_FIELD_NUM_ROWS];
+    for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k) {
+      const size_t li = i + size_t(k);
+      const InternalArrayLayout &row = d.internal_arrays[li];
+      if (!row.name || strcmp(row.name, coef_names[k]) || row.c != c || row.cmp != 0 ||
+          row.elements != ntot || row.element_type != InternalArrayLayout::realnum_value)
+        throw std::runtime_error("invalid gyrotropic_field coefficient layout");
+      ptrdiff_t offset = 0;
+      if (!f.array_catalog->locate(base + row.offset_elements, ids[k], offset) || offset != 0 ||
+          !is_valid(ids[k]))
+        throw std::runtime_error("gyrotropic_field coefficient rows do not resolve to ArrayIds");
+      const ArraySpec &spec = f.array_catalog->spec(ids[k]);
+      const StorageKey &key = f.array_catalog->key(ids[k]);
+      if (is_valid(spec.alias_of) || spec.role != array_role::polarization ||
+          spec.element_type != ElementType::realnum_value || spec.elements != ntot ||
+          key.chunk != d.chunk || key.kind != int(array_kind::polarization_internal) ||
+          key.component_ != int(c) || key.cmp != 0 ||
+          key.aux != polarization_storage_aux(d.ft, d.state_index, li))
+        throw std::runtime_error(
+            "gyrotropic_field coefficient ArrayIds have incompatible storage metadata");
+    }
+    bool used = false;
+    for (GyrotropicStateArrays &arrays : d.gyrotropic_states)
+      if (arrays.c == c) {
+        for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k) arrays.coef[k] = ids[k];
+        used = true;
+      }
+    if (!used) throw std::runtime_error("gyrotropic_field coefficient rows have no state");
+    bound[int(c)] = true;
+  }
+  for (const GyrotropicStateArrays &arrays : d.gyrotropic_states)
+    if (!bound[int(arrays.c)])
+      throw std::runtime_error("gyrotropic_field state has no coefficient rows");
 }
 
 void build_multilevel_state_arrays(fields &f, fields_chunk &fc, polarization_state *state,
@@ -1277,7 +1351,15 @@ void build_polarization_descriptors(fields &f, std::vector<PolarizationDescripto
           const gyrotropic_susceptibility &gyro =
               static_cast<const gyrotropic_susceptibility &>(*p->s);
           d.gyrotropic = susceptibility_descriptor_builder::gyrotropic_parameters(gyro);
-          build_gyrotropic_state_arrays(f, fc, p, d);
+          build_gyrotropic_state_arrays(f, fc, p, d, d.internal_arrays.size());
+        }
+        else if (d.kind == SusceptibilityKind::gyrotropic_field) {
+          /* omega_0 and the model; gamma, alpha and the tensor are zero (the
+             per-point rows replace them). */
+          const gyrotropic_susceptibility &gyro =
+              static_cast<const gyrotropic_susceptibility &>(*p->s);
+          d.gyrotropic = susceptibility_descriptor_builder::gyrotropic_parameters(gyro);
+          build_gyrotropic_field_state_arrays(f, fc, p, d);
         }
         else if (d.kind == SusceptibilityKind::multilevel) {
           const multilevel_susceptibility &multilevel =
@@ -1311,6 +1393,7 @@ void build_polarization_descriptors(fields &f, std::vector<PolarizationDescripto
           if (d.kind != SusceptibilityKind::lorentzian &&
               d.kind != SusceptibilityKind::noisy_lorentzian &&
               d.kind != SusceptibilityKind::gyrotropic &&
+              d.kind != SusceptibilityKind::gyrotropic_field &&
               d.kind != SusceptibilityKind::multilevel) {
             DOCMP2 {
               if (p->s->needs_P(c, cmp, fc.f))

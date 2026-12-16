@@ -972,11 +972,14 @@ void validate_material_classification_consumers(const StoragePlan &plan,
       require_live_array(plan, id, "constitutive action");
     require_pml(plan, u.pml, "constitutive PML action");
   }
-  for (const PolarizationUpdate &u : steps.polarization_updates)
+  for (const PolarizationUpdate &u : steps.polarization_updates) {
     for (ArrayId id : {u.p, u.p_prev, u.p_cross1, u.p_prev_cross1, u.p_cross2,
                        u.p_prev_cross2, u.primary_w, u.cross_w1, u.cross_w2,
                        u.diagonal_sigma, u.offdiagonal_sigma1, u.offdiagonal_sigma2})
       require_live_array(plan, id, "polarization action");
+    for (ArrayId id : u.gyro_coef)
+      require_live_array(plan, id, "polarization coefficient action");
+  }
   for (const MultilevelTransitionUpdate &u : steps.multilevel_transition_updates)
     for (ArrayId id : {u.p, u.p_prev, u.w, u.diagonal_sigma, u.populations})
       require_live_array(plan, id, "multilevel transition action");

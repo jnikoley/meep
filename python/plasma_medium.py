@@ -298,7 +298,10 @@ class PlasmaMedium:
 
     @staticmethod
     def _check_bounds(bounds):
-        lo, hi = (np.asarray(b, dtype=float).ravel() for b in bounds)
+        def as3(b):  # mp.Vector3 or any 3-sequence (Vector3.__array__ takes no dtype)
+            return np.array([b.x, b.y, b.z] if hasattr(b, "x") else b, dtype=float).ravel()
+
+        lo, hi = (as3(b) for b in bounds)
         if lo.size != 3 or hi.size != 3 or np.any(hi < lo):
             raise ValueError("bounds must be ((xlo, ylo, zlo), (xhi, yhi, zhi)) with hi >= lo")
         return (tuple(lo), tuple(hi))

@@ -371,5 +371,181 @@ class TestPlasmaMediumNumpy(unittest.TestCase):
             med.coefficients(mp.Ex, np.zeros((2, 3)))
 
 
+_nvidia_state = {}
+
+
+def _nvidia_available():
+    """True if a single-rank NVIDIA backend runs here (probed once)."""
+    if "ok" not in _nvidia_state:
+        ok = False
+        if mp.count_processors() == 1:
+            try:
+                # the NVIDIA backend needs a communicator context; from Python
+                # nothing else installs one
+                mp.divide_parallel_processes(1)
+                sim = mp.Simulation(
+                    cell_size=mp.Vector3(2, 2, 2),
+                    resolution=8,
+                    sources=[
+                        mp.Source(mp.GaussianSource(0.8, fwidth=0.4), mp.Ex, mp.Vector3())
+                    ],
+                    backend="nvidia",
+                    accelerator_strict=False,
+                )
+                sim.run(until=0.5)
+                ok = sim.get_execution_runtime_report().get("resolved_backend") == "nvidia"
+                sim.reset_meep()
+            except Exception:  # no device, no CUDA build, ...
+                ok = False
+        _nvidia_state["ok"] = ok
+    return _nvidia_state["ok"]
+
+
+class TestPlasmaMediumNvidia(unittest.TestCase):
+    """The native NVIDIA kind (SusceptibilityKind::gyrotropic_field): the GPU
+    steps the plasma itself, with no host fallback, and agrees with the CPU."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not _nvidia_available():
+            raise unittest.SkipTest("no single-rank NVIDIA backend")
+
+    @staticmethod
+    def _closure(s):
+        x, y, z = s.x, s.y, s.z
+        # oblique bias varying in space, with a b = 0 band (x > 0.35); damping
+        # tensor with gamma_par != gamma_perp, both varying
+        on = (x < 0.35).astype(float)
+        bias = np.stack(
+            [
+                on * (0.3 + 0.2 * np.sin(2 * x)),
+                on * (-0.2 + 0.1 * y),
+                on * (0.7 + 0.3 * np.cos(z)),
+            ],
+            axis=-1,
+        )
+        return mp.PlasmaCoefficients(
+            sigma=1.0 + 0.5 * np.exp(-(x * x + y * y)),
+            bias=bias,
+            gamma_perp=0.02 + 0.01 * (z + 2) ** 2,
+            gamma_par=0.15 + 0.05 * x * x,
+        )
+
+    def _sim(
+        self, backend, plasma_media=(), geometry=(), precision="native", num_chunks=0, pml=True
+    ):
+        sources = [
+            mp.Source(
+                mp.GaussianSource(0.8, fwidth=0.4),
+                component=mp.Ex,
+                center=mp.Vector3(0.1, -0.05, -0.4),
+            ),
+            mp.Source(
+                mp.GaussianSource(0.8, fwidth=0.4),
+                component=mp.Ez,
+                center=mp.Vector3(-0.2, 0.15, 0.3),
+            ),
+        ]
+        return mp.Simulation(
+            cell_size=mp.Vector3(2.5, 2.5, 3.0),
+            resolution=10,
+            boundary_layers=[mp.PML(0.4)] if pml else [],
+            k_point=False if pml else mp.Vector3(),
+            geometry=list(geometry),
+            plasma_media=list(plasma_media),
+            sources=sources,
+            num_chunks=num_chunks,
+            backend=backend,
+            precision=precision,
+            accelerator_strict=False,  # PlasmaMedium uses the host-reference material route
+        )
+
+    def _fields(self, sim, t=12):
+        sim.run(until=t)
+        out = [sim.get_array(component=c) for c in (mp.Ex, mp.Ey, mp.Ez, mp.Hy)]
+        if sim.backend == "nvidia":
+            rep = sim.get_execution_runtime_report()
+            self.assertEqual(rep["resolved_backend"], "nvidia")
+            # stepped on the device: no host-custom fallback, no per-step transfers
+            self.assertEqual(rep["host_fallback_count"], 0)
+            self.assertEqual(rep["device_to_host_bytes"], 0)
+        sim.reset_meep()
+        return out
+
+    def assert_fields_close(self, f1, f2, rtol):
+        for a, b in zip(f1, f2):
+            scale = max(np.abs(b).max(), 1e-30)
+            self.assertLess(np.abs(a - b).max() / scale, rtol)
+
+    def _medium(self, **kw):
+        return mp.PlasmaMedium(closure=self._closure, n_e=1.0, frequency=0.6, **kw)
+
+    def test_drude_bounded_matches_cpu(self):
+        # bounded and masked: most of the 27 chunks have no plasma (empty descriptors)
+        kw = dict(
+            bounds=((-0.7, -0.6, -0.9), (0.6, 0.7, 0.8)),
+            mask=lambda x, y, z: (np.abs(x) < 0.6) & (np.abs(y) < 0.6) & (np.abs(z) < 0.8),
+        )
+        cpu = self._fields(self._sim("cpu", [self._medium(**kw)], num_chunks=27))
+        gpu = self._fields(self._sim("nvidia", [self._medium(**kw)], num_chunks=27))
+        self.assert_fields_close(gpu, cpu, 1e-12)
+
+    def test_lorentzian_matches_cpu(self):
+        cpu = self._fields(self._sim("cpu", [self._medium(drude=False)]))
+        gpu = self._fields(self._sim("nvidia", [self._medium(drude=False)]))
+        self.assert_fields_close(gpu, cpu, 1e-12)
+
+    def test_mixed_precision(self):
+        cpu = self._fields(self._sim("cpu", [self._medium()]))
+        gpu = self._fields(self._sim("nvidia", [self._medium()], precision="mixed"))
+        self.assert_fields_close(gpu, cpu, 2e-5)  # measured 2.4e-6 (f32 storage)
+
+    def test_checkpoint_roundtrip(self):
+        # the coefficient rows travel with P as published polarization rows.
+        # Periodic cell: loading a field checkpoint with PML fails on every
+        # backend in this fork ("... not a supported canonical full-grid
+        # realnum field/material row: pml_sig"), plasma or not.
+        import tempfile
+
+        dirname = tempfile.mkdtemp(prefix="plasma_ckpt_")
+        try:
+            a = self._sim("nvidia", [self._medium()], pml=False)
+            a.run(until=4)
+            a.dump(dirname, dump_structure=False, dump_fields=True)
+            ref = self._fields(a, t=4)
+            b = self._sim("nvidia", [self._medium()], pml=False)
+            b.load(dirname, load_structure=False, load_fields=True)
+            self.assert_fields_close(self._fields(b, t=4), ref, 1e-12)
+        finally:
+            shutil.rmtree(dirname, ignore_errors=True)
+
+    def test_uniform_matches_gpu_gyrotropic(self):
+        # gamma_par == gamma_perp, uniform: the stock gyrotropic kind on the GPU
+        b, gamma = mp.Vector3(0.3, -0.2, 0.7), 0.05
+        ref = self._fields(
+            self._sim(
+                "nvidia",
+                geometry=[
+                    mp.Block(
+                        center=mp.Vector3(),
+                        size=mp.Vector3(mp.inf, mp.inf, mp.inf),
+                        material=mp.Medium(
+                            E_susceptibilities=[
+                                mp.GyrotropicDrudeSusceptibility(
+                                    frequency=0.6, gamma=gamma, sigma=1, bias=b
+                                )
+                            ]
+                        ),
+                    )
+                ],
+            )
+        )
+        med = mp.PlasmaMedium(
+            closure=raw_closure(1.0, np.array([b.x, b.y, b.z]), gamma), n_e=1.0, frequency=0.6
+        )
+        new = self._fields(self._sim("nvidia", [med]))
+        self.assert_fields_close(new, ref, 1e-9)
+
+
 if __name__ == "__main__":
     unittest.main()

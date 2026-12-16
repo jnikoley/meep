@@ -247,7 +247,8 @@ bool polarization_update_aliases(const fields &f, const PolarizationUpdate &d, A
                                 d.p_prev_cross1, d.p_cross2,    d.p_prev_cross2,
                                 d.primary_w,  d.cross_w1,     d.cross_w2,
                                 d.diagonal_sigma, d.offdiagonal_sigma1,
-                                d.offdiagonal_sigma2};
+                                d.offdiagonal_sigma2, d.gyro_coef[0], d.gyro_coef[1],
+                                d.gyro_coef[2], d.gyro_coef[3], d.gyro_coef[4]};
   for (ArrayId candidate : candidates)
     if (is_valid(candidate) &&
         canonical_array(*f.array_catalog, candidate) == protected_id)
@@ -269,6 +270,8 @@ void add_polarization_recurrence_accesses(fields &f, Operation &op,
   add_access(f, op, update.diagonal_sigma, AccessMode::read);
   add_access(f, op, update.offdiagonal_sigma1, AccessMode::read);
   add_access(f, op, update.offdiagonal_sigma2, AccessMode::read);
+  for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k)
+    add_access(f, op, update.gyro_coef[k], AccessMode::read);
 }
 
 } // namespace
@@ -323,8 +326,15 @@ void append_polarization_update_group_impl(fields &f, StepPlan &plan, Operation 
   if (!recurrences.empty()) recurrence_kind = recurrences.front().kind;
   const uint32_t recurrence_index = uint32_t(plan.polarization_updates.size());
   for (const PolarizationUpdate &update : recurrences) {
-    if ((update.kind != PolarizationUpdateKind::lorentzian &&
-         update.kind != PolarizationUpdateKind::gyrotropic) ||
+    bool coef_complete = true, coef_any = false;
+    for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k) {
+      coef_complete = coef_complete && is_valid(update.gyro_coef[k]);
+      coef_any = coef_any || is_valid(update.gyro_coef[k]);
+    }
+    if ((update.kind == PolarizationUpdateKind::gyrotropic_field ? !coef_complete : coef_any) ||
+        (update.kind != PolarizationUpdateKind::lorentzian &&
+         update.kind != PolarizationUpdateKind::gyrotropic &&
+         update.kind != PolarizationUpdateKind::gyrotropic_field) ||
         update.kind != recurrence_kind ||
         !is_valid(update.p) || !is_valid(update.p_prev) || !is_valid(update.primary_w) ||
         !is_valid(update.diagonal_sigma) || update.p == update.p_prev ||
@@ -521,9 +531,12 @@ void append_multilevel_update_group_impl(
         prior_state_arrays.insert(canonical);
         prior_dynamic_arrays.insert(canonical);
       }
-    const ArrayId read_ids[] = {update.primary_w, update.cross_w1, update.cross_w2,
-                                update.diagonal_sigma, update.offdiagonal_sigma1,
-                                update.offdiagonal_sigma2};
+    const ArrayId read_ids[] = {update.primary_w,         update.cross_w1,
+                                update.cross_w2,          update.diagonal_sigma,
+                                update.offdiagonal_sigma1, update.offdiagonal_sigma2,
+                                update.gyro_coef[0],      update.gyro_coef[1],
+                                update.gyro_coef[2],      update.gyro_coef[3],
+                                update.gyro_coef[4]};
     for (ArrayId id : read_ids)
       if (is_valid(id))
         prior_dynamic_arrays.insert(canonical_array(*f.array_catalog, id).value);
@@ -829,6 +842,8 @@ bool polarization_updates_equal(const PolarizationUpdate &a, const PolarizationU
       a.noise_amplitude != b.noise_amplitude ||
       a.noise_algorithm_version != b.noise_algorithm_version)
     return false;
+  for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k)
+    if (a.gyro_coef[k] != b.gyro_coef[k]) return false;
   for (int axis = 0; axis < 3; ++axis) {
     if (a.region.counts[axis] != b.region.counts[axis] ||
         a.region.strides[axis] != b.region.strides[axis])
@@ -1856,6 +1871,8 @@ private:
     mix_double(sig, d.dt);
     mix_double(sig, d.noise_amplitude);
     mix(sig, uint64_t(d.noise_algorithm_version));
+    for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k)
+      hash_id(sig, d.gyro_coef[k]);
   }
   static void hash_polarization_group(uint64_t &sig, const PolarizationUpdateGroup &d) {
     mix(sig, uint64_t(d.kind));
@@ -2138,6 +2155,7 @@ void StepPlanBuilder::add_polarizations(field_type ft) {
         (descriptor.kind != SusceptibilityKind::lorentzian &&
          descriptor.kind != SusceptibilityKind::noisy_lorentzian &&
          descriptor.kind != SusceptibilityKind::gyrotropic &&
+         descriptor.kind != SusceptibilityKind::gyrotropic_field &&
          descriptor.kind != SusceptibilityKind::multilevel))
       continue;
     if (descriptor.chunk < 0 || descriptor.chunk >= f_.num_chunks)
@@ -2420,7 +2438,8 @@ void StepPlanBuilder::add_polarizations(field_type ft) {
       }
     }
 
-    for (size_t si = 0; descriptor.kind == SusceptibilityKind::gyrotropic &&
+    const bool gyro_field = descriptor.kind == SusceptibilityKind::gyrotropic_field;
+    for (size_t si = 0; (descriptor.kind == SusceptibilityKind::gyrotropic || gyro_field) &&
                         si < descriptor.gyrotropic_states.size();
          ++si) {
       const GyrotropicStateArrays &state = descriptor.gyrotropic_states[si];
@@ -2432,7 +2451,16 @@ void StepPlanBuilder::add_polarizations(field_type ft) {
       const int sigma_aux = descriptor.state_index * NUM_FIELD_TYPES + int(ft);
 
       PolarizationUpdate update = {};
-      update.kind = PolarizationUpdateKind::gyrotropic;
+      update.kind = gyro_field ? PolarizationUpdateKind::gyrotropic_field
+                               : PolarizationUpdateKind::gyrotropic;
+      if (gyro_field) {
+        // bias rows permuted into the local frame; the damping rows as they are
+        update.gyro_coef[0] = state.coef[GYRO_FIELD_BX + (int(d0) - int(X))];
+        update.gyro_coef[1] = state.coef[GYRO_FIELD_BX + (int(d1) - int(X))];
+        update.gyro_coef[2] = state.coef[GYRO_FIELD_BX + (int(d2) - int(X))];
+        update.gyro_coef[3] = state.coef[GYRO_FIELD_GAMMA_PERP];
+        update.gyro_coef[4] = state.coef[GYRO_FIELD_GAMMA_PAR];
+      }
       update.region = make_region(fc.gv, descriptor.chunk, state.c, state.cmp,
                                   fc.gv.little_owned_corner(state.c), fc.gv.big_corner());
       update.ft = ft;
@@ -2938,7 +2966,9 @@ void StepPlanBuilder::add_eh(field_type ft, Guard guard) {
                                   descriptor.kind == SusceptibilityKind::noisy_lorentzian;
       const size_t state_count = lorentz_family
                                      ? descriptor.lorentzian_states.size()
-                                 : descriptor.kind == SusceptibilityKind::gyrotropic
+                                 : descriptor.kind == SusceptibilityKind::gyrotropic ||
+                                           descriptor.kind ==
+                                               SusceptibilityKind::gyrotropic_field
                                      ? descriptor.gyrotropic_states.size()
                                      : 0;
       for (size_t si = 0; si < state_count; ++si) {

@@ -2718,6 +2718,114 @@ nvidia::gyrotropic_update_launch compile_gyrotropic_update(
   return result;
 }
 
+nvidia::gyrotropic_field_update_launch compile_gyrotropic_field_update(
+    const PolarizationUpdate &source, NvidiaBackendState &state) {
+  if (source.region.variant_key)
+    throw std::invalid_argument("gyrotropic_field descriptor has Lorentzian variant bits");
+  if ((!is_electric(source.region.c) && !is_magnetic(source.region.c)) ||
+      component_direction(source.region.c) < X || component_direction(source.region.c) > Z)
+    throw std::invalid_argument("gyrotropic_field descriptor requires a Cartesian E/H component");
+  if (source.gyro_model != GYROTROPIC_LORENTZIAN && source.gyro_model != GYROTROPIC_DRUDE)
+    throw std::invalid_argument("gyrotropic_field descriptor has an invalid model");
+  if (!std::isfinite(source.omega_0) || !std::isfinite(source.dt) || !(source.dt > 0))
+    throw std::invalid_argument("gyrotropic_field descriptor has invalid coefficients");
+  const ArrayId state_ids[6] = {source.p,          source.p_prev,  source.p_cross1,
+                                source.p_prev_cross1, source.p_cross2, source.p_prev_cross2};
+  for (int i = 0; i < 6; ++i) {
+    if (!is_valid(state_ids[i]) || state_ids[i].value >= state.plan_.arrays.size())
+      throw std::invalid_argument("gyrotropic_field descriptor has incomplete state");
+    for (int j = i + 1; j < 6; ++j)
+      if (state_ids[i] == state_ids[j])
+        throw std::invalid_argument("gyrotropic_field descriptor state arrays alias");
+  }
+  for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k) {
+    if (!is_valid(source.gyro_coef[k]) || source.gyro_coef[k].value >= state.plan_.arrays.size())
+      throw std::invalid_argument("gyrotropic_field descriptor has incomplete coefficients");
+    for (int i = 0; i < 6; ++i)
+      if (source.gyro_coef[k] == state_ids[i])
+        throw std::invalid_argument("gyrotropic_field coefficients alias its state");
+  }
+  if (!is_valid(source.primary_w) || !is_valid(source.diagonal_sigma))
+    throw std::invalid_argument("gyrotropic_field descriptor has incomplete driving operands");
+  if (is_valid(source.offdiagonal_sigma1) || is_valid(source.offdiagonal_sigma2))
+    throw std::invalid_argument("gyrotropic media do not support anisotropic sigma");
+
+  nvidia::gyrotropic_field_update_launch result = {};
+  result.region = flat_region_for(source.region);
+  result.precision = scalar_precision_for(state.plan_, source.p, "gyrotropic_field P0");
+  const size_t state_elements = state.plan_.arrays[source.p.value].elements;
+  for (int i = 0; i < 6 + GYRO_FIELD_NUM_ROWS; ++i) {
+    const ArrayId id = i < 6 ? state_ids[i] : source.gyro_coef[i - 6];
+    const ArraySpec &spec = state.plan_.arrays[id.value];
+    if (spec.role != array_role::polarization)
+      throw std::invalid_argument("gyrotropic_field row is not polarization storage");
+    if (spec.elements != state_elements)
+      throw std::invalid_argument("gyrotropic_field rows have incompatible extents");
+    require_same_precision(state.plan_, id, result.precision, "gyrotropic_field polarization row");
+  }
+  require_same_precision(state.plan_, source.primary_w, result.precision, "gyrotropic_field W0");
+  require_same_precision(state.plan_, source.cross_w1, result.precision, "gyrotropic_field W1");
+  require_same_precision(state.plan_, source.cross_w2, result.precision, "gyrotropic_field W2");
+  require_same_precision(state.plan_, source.diagonal_sigma, result.precision,
+                         "gyrotropic_field diagonal sigma");
+  result.p[0] = device_address(state, source.p, "gyrotropic_field P0");
+  result.p_prev[0] = device_address(state, source.p_prev, "gyrotropic_field P0 previous");
+  result.p[1] = device_address(state, source.p_cross1, "gyrotropic_field P1");
+  result.p_prev[1] =
+      device_address(state, source.p_prev_cross1, "gyrotropic_field P1 previous");
+  result.p[2] = device_address(state, source.p_cross2, "gyrotropic_field P2");
+  result.p_prev[2] =
+      device_address(state, source.p_prev_cross2, "gyrotropic_field P2 previous");
+  result.w[0] = device_address(state, source.primary_w, "gyrotropic_field W0");
+  result.w[1] =
+      optional_device_address(state, source.cross_w1, result.precision, "gyrotropic_field W1");
+  result.w[2] =
+      optional_device_address(state, source.cross_w2, result.precision, "gyrotropic_field W2");
+  result.sigma = device_address(state, source.diagonal_sigma, "gyrotropic_field diagonal sigma");
+  for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k)
+    result.coef[k] = device_address(state, source.gyro_coef[k], "gyrotropic_field coefficient");
+  result.primary_stride = source.primary_stride;
+  result.cross_stride1 = source.cross_stride1;
+  result.cross_stride2 = source.cross_stride2;
+
+  /* The same realnum expressions as the host update_P. */
+  const realnum omega2pidt = 2 * pi * realnum(source.omega_0) * realnum(source.dt);
+  const realnum omega0dtsqr = omega2pidt * omega2pidt;
+  result.omega0dtsqr = omega0dtsqr;
+  result.diagonal = 2 - (source.gyro_model == GYROTROPIC_DRUDE ? 0 : omega0dtsqr);
+  result.pt = realnum(pi * realnum(source.dt));
+
+  const ptrdiff_t region_min = ptrdiff_t(result.region.base);
+  const ptrdiff_t region_max = checked_region_max(result.region);
+  for (int i = 0; i < 6; ++i)
+    validate_index_range(state.plan_, state_ids[i], region_min, region_max,
+                         "gyrotropic_field polarization state");
+  for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k)
+    validate_index_range(state.plan_, source.gyro_coef[k], region_min, region_max,
+                         "gyrotropic_field coefficient");
+  validate_index_range(state.plan_, source.primary_w, region_min, region_max,
+                       "gyrotropic_field W0");
+  validate_index_range(state.plan_, source.diagonal_sigma, region_min, region_max,
+                       "gyrotropic_field diagonal sigma");
+  if (is_valid(source.cross_w1)) {
+    const ptrdiff_t negative_cross = checked_negate(source.cross_stride1, "gyrotropic_field W1");
+    const ptrdiff_t combined =
+        checked_shift(source.primary_stride, negative_cross, "gyrotropic_field W1");
+    validate_shifted_index_range(state.plan_, source.cross_w1, region_min, region_max, 0,
+                                 negative_cross, source.primary_stride, combined,
+                                 "gyrotropic_field W1");
+  }
+  if (is_valid(source.cross_w2)) {
+    const ptrdiff_t negative_cross = checked_negate(source.cross_stride2, "gyrotropic_field W2");
+    const ptrdiff_t combined =
+        checked_shift(source.primary_stride, negative_cross, "gyrotropic_field W2");
+    validate_shifted_index_range(state.plan_, source.cross_w2, region_min, region_max, 0,
+                                 negative_cross, source.primary_stride, combined,
+                                 "gyrotropic_field W2");
+  }
+  return result;
+}
+
 bool same_polarization_access(const BufferAccess &a, const BufferAccess &b) {
   return a.array.id == b.array.id && a.array.offset == b.array.offset &&
          a.array.elements == b.array.elements && a.mode == b.mode;
@@ -2803,6 +2911,10 @@ nvidia::compiled_polarization_update compile_polarization_update(
     case PolarizationUpdateKind::gyrotropic:
       result.kind = nvidia::compiled_polarization_update::kind_type::gyrotropic;
       result.gyrotropic = compile_gyrotropic_update(source, state);
+      break;
+    case PolarizationUpdateKind::gyrotropic_field:
+      result.kind = nvidia::compiled_polarization_update::kind_type::gyrotropic_field;
+      result.gyrotropic_field = compile_gyrotropic_field_update(source, state);
       break;
     case PolarizationUpdateKind::noisy_add: {
       if (source.region.variant_key || !is_valid(source.p) || !is_valid(source.diagonal_sigma) ||
@@ -4603,6 +4715,7 @@ bool has_live_host_custom(const fields &f) {
                             p = p->next)
       if (p->s && typeid(*p->s) != typeid(noisy_lorentzian_susceptibility) &&
           typeid(*p->s) != typeid(gyrotropic_susceptibility) &&
+          typeid(*p->s) != typeid(gyrotropic_field_susceptibility) &&
           typeid(*p->s) != typeid(multilevel_susceptibility) &&
           typeid(*p->s) != typeid(lorentzian_susceptibility))
         return true;
@@ -9719,6 +9832,7 @@ Executable *NvidiaBackend::compile(const StepPlan &plan, BackendState &raw_state
         if (d.kind != SusceptibilityKind::lorentzian &&
             d.kind != SusceptibilityKind::noisy_lorentzian &&
             d.kind != SusceptibilityKind::gyrotropic &&
+            d.kind != SusceptibilityKind::gyrotropic_field &&
             d.kind != SusceptibilityKind::multilevel &&
             d.kind != SusceptibilityKind::host_custom)
           throw std::invalid_argument(std::string("NVIDIA does not support polarization kind ") +
@@ -9727,12 +9841,14 @@ Executable *NvidiaBackend::compile(const StepPlan &plan, BackendState &raw_state
           throw std::invalid_argument("NVIDIA Lorentzian descriptor has no resident state");
         /* A chunk the medium does not reach publishes an empty layout (no
            component needs P there): it is inert, like the host update_P. */
-        if (d.kind == SusceptibilityKind::gyrotropic && d.gyrotropic_states.empty() &&
-            !d.internal_arrays.empty())
+        if ((d.kind == SusceptibilityKind::gyrotropic ||
+             d.kind == SusceptibilityKind::gyrotropic_field) &&
+            d.gyrotropic_states.empty() && !d.internal_arrays.empty())
           throw std::invalid_argument("NVIDIA gyrotropic descriptor has no resident state");
         if (d.kind == SusceptibilityKind::multilevel && !d.has_internal_state)
           throw std::invalid_argument("NVIDIA multilevel descriptor has no resident state");
-        if (f_.gv.dim == Dcyl && d.kind == SusceptibilityKind::gyrotropic)
+        if (f_.gv.dim == Dcyl && (d.kind == SusceptibilityKind::gyrotropic ||
+                                  d.kind == SusceptibilityKind::gyrotropic_field))
           throw std::invalid_argument("NVIDIA cylindrical gyrotropic media are not supported");
         if (f_.gv.dim == Dcyl && d.kind == SusceptibilityKind::multilevel)
           throw std::invalid_argument("NVIDIA cylindrical multilevel media are not supported");

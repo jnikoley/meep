@@ -463,6 +463,18 @@ public:
   virtual ~gyrotropic_field_susceptibility();
   virtual susceptibility *clone() const { return new gyrotropic_field_susceptibility(*this); }
 
+  /* The internal data is gyrotropic_susceptibility's (P and P_prev), followed
+     by a copy of the coefficient rows of every component that needs P, which
+     internal_layout publishes so a resident backend holds them as
+     polarization rows.  init_internal_data refreshes the copy from coef; the
+     host update_P reads coef itself. */
+  virtual void *new_internal_data(realnum *W[NUM_FIELD_COMPONENTS][2], const grid_volume &gv) const;
+  virtual void init_internal_data(realnum *W[NUM_FIELD_COMPONENTS][2], realnum dt,
+                                  const grid_volume &gv, void *data) const;
+  virtual void *copy_internal_data(void *data) const;
+  virtual bool internal_layout(std::vector<InternalArrayLayout> &out, const grid_volume &gv,
+                               void *P_internal_data) const;
+
   virtual void update_P(realnum *W[NUM_FIELD_COMPONENTS][2],
                         realnum *W_prev[NUM_FIELD_COMPONENTS][2], realnum dt, const grid_volume &gv,
                         void *P_internal_data) const;
