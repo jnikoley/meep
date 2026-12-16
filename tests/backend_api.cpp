@@ -11406,17 +11406,8 @@ static void test_backend_safe_host_access() {
   CHECK(sum_to_all(int(accesses.dft_reads)) == sum_to_all(local_dft_chunks),
         "DFT array query redundantly refreshed accumulator storage");
 
-  accesses.reads = accesses.field_reads = accesses.dft_reads = accesses.max_elements = 0;
-  dft_chunk *chunklists[1] = {monitor.chunks};
-  std::unique_ptr<std::complex<realnum>[]> encoded_dft;
-  std::complex<realnum> *encoded_array = NULL;
-  direction dirs[3];
-  f->process_dft_component(chunklists, 1, 0, NO_COMPONENT, NULL, &encoded_array, &rank, dims, dirs);
-  encoded_dft.reset(encoded_array);
-  CHECK(encoded_dft.get() != NULL && sum_to_all(int(accesses.dft_reads)) > 0,
-        "encoded DFT component did not refresh its normalized accumulator storage");
-  CHECK(sum_to_all(int(accesses.dft_reads)) == sum_to_all(local_dft_chunks),
-        "encoded DFT component redundantly refreshed accumulator storage");
+  /* Encoded (non-field) components are rejected by process_dft_component since
+     upstream 1008bc59, so there is no encoded-component refresh path to test. */
 
   accesses.fail_read_rank = 0;
   bool dft_array_failure = false;

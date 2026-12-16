@@ -605,14 +605,14 @@ static void test_legacy_flux_descriptors() {
               "legacy flux %zu term %zu changed the E*/H phase product", fi, ti);
         size_t expected_base = 0;
         for (int axis = 0; axis < 3; ++axis) {
-          const direction d = fc.gv.yucky_direction(axis);
-          const size_t count = size_t((region.end.yucky_val(axis) -
-                                       region.begin.yucky_val(axis)) /
+          const direction d = fc.gv.nested_loop_direction(axis);
+          const size_t count = size_t((region.end.nested_loop_val(axis) -
+                                       region.begin.nested_loop_val(axis)) /
                                           2 +
                                       1);
           const ptrdiff_t stride = fc.gv.stride(d);
-          expected_base += size_t((region.begin.yucky_val(axis) -
-                                   fc.gv.little_corner().yucky_val(axis)) /
+          expected_base += size_t((region.begin.nested_loop_val(axis) -
+                                   fc.gv.little_corner().nested_loop_val(axis)) /
                                   2) *
                            size_t(stride);
           CHECK(term.counts[axis] == count && term.strides[axis] == stride,

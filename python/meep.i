@@ -297,19 +297,29 @@ PyObject *py_do_harminv(PyObject *vals, double dt, double f_min, double f_max, i
                      double err_thresh, double rel_amp_thresh, double amp_thresh) {
     // Return value: New reference
 
+    // Accept any sequence of numbers (list, tuple, NumPy array, ...).
+    PyObject *seq = PySequence_Fast(vals, "py_do_harminv: vals must be a sequence of numbers");
+    if (!seq) return NULL;
+
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+    std::complex<double> *items = new std::complex<double>[n];
+
+    for(Py_ssize_t i = 0; i < n; i++) {
+        Py_complex py_c = PyComplex_AsCComplex(PySequence_Fast_GET_ITEM(seq, i));
+        if (py_c.real == -1.0 && PyErr_Occurred()) {
+            delete[] items;
+            Py_DECREF(seq);
+            return NULL;
+        }
+        std::complex<double> c(py_c.real, py_c.imag);
+        items[i] = c;
+    }
+    Py_DECREF(seq);
+
     std::complex<double> *amp = new std::complex<double>[maxbands];
     double *freq_re = new double[maxbands];
     double *freq_im = new double[maxbands];
     double *freq_err = new double[maxbands];
-
-    Py_ssize_t n = PyList_Size(vals);
-    std::complex<double> *items = new std::complex<double>[n];
-
-    for(int i = 0; i < n; i++) {
-        Py_complex py_c = PyComplex_AsCComplex(PyList_GetItem(vals, i));
-        std::complex<double> c(py_c.real, py_c.imag);
-        items[i] = c;
-    }
 
     maxbands = do_harminv(items, n, dt, f_min, f_max, maxbands, amp,
                           freq_re, freq_im, freq_err, spectral_density, Q_thresh,
@@ -609,6 +619,23 @@ PyObject *_get_array_slice_dimensions(meep::fields *f, const meep::volume &where
     return rval;
 }
 
+/* Return fields::get_array_metadata's packed
+   [NX, xtics, NY, ytics, NZ, ztics, weights] vector as a numpy float64 array.
+   Going through the %template(DoubleVector) wrapper instead would marshal the
+   (potentially very large) weights array one Python float at a time. */
+PyObject *_get_array_metadata(meep::fields *f, const meep::volume &where) {
+    // Return value: New reference
+    std::vector<double> xyzw = f->get_array_metadata(where);
+
+    npy_intp size = static_cast<npy_intp>(xyzw.size());
+    PyObject *py_arr = PyArray_SimpleNew(1, &size, NPY_DOUBLE);
+    if (!py_arr) return NULL;
+    if (size > 0) {
+        memcpy(PyArray_DATA((PyArrayObject *)py_arr), xyzw.data(), xyzw.size() * sizeof(double));
+    }
+    return py_arr;
+}
+
 #ifdef HAVE_MPB
 meep::eigenmode_data *_get_eigenmode(meep::fields *f, double frequency, meep::direction d, const meep::volume where,
                                      const meep::volume eig_vol, int band_num, const meep::vec &_kpoint,
@@ -658,6 +685,7 @@ void _get_eigenmode(meep::fields *f, double frequency, meep::direction d, const 
 %feature("nothreadallow") _get_farfield;
 %feature("nothreadallow") py_do_harminv;
 %feature("nothreadallow") _get_array_slice_dimensions;
+%feature("nothreadallow") _get_array_metadata;
 %feature("nothreadallow") _get_gradient;
 %feature("nothreadallow") _get_dft_array;
 
@@ -774,7 +802,10 @@ meep::volume_list *make_volume_list(const meep::volume &v, int c,
 // Typemap suite for vector3
 
 %typecheck (SWIG_TYPECHECK_POINTER) vector3 {
-    $1 = PyObject_IsInstance($input, py_vector3_object());
+    // PyObject_IsInstance returns -1, with an exception set, on error.
+    int is_vector3 = PyObject_IsInstance($input, py_vector3_object());
+    if (is_vector3 < 0) PyErr_Clear();
+    $1 = is_vector3 == 1;
 }
 
 %typemap(in) vector3 {
@@ -1567,6 +1598,7 @@ void _get_gradient(PyObject *grad, double scalegrad,
 %template(get_dft_fields_array) _get_dft_array<meep::dft_fields>;
 %template(get_dft_force_array) _get_dft_array<meep::dft_force>;
 %template(get_dft_near2far_array) _get_dft_array<meep::dft_near2far>;
+%template(get_dft_energy_array) _get_dft_array<meep::dft_energy>;
 
 %template(FragmentStatsVector) std::vector<meep_geom::fragment_stats>;
 %template(DftDataVector) std::vector<meep_geom::dft_data>;
@@ -1590,6 +1622,18 @@ void _get_gradient(PyObject *grad, double scalegrad,
 
 // per-point coefficient rows are internal; Python fills them via PlasmaMedium
 %ignore meep::gyrotropic_field_susceptibility::coef;
+
+// SWIG warnings filtered for the declarations below:
+// 325: Nested struct not currently supported (ignored).
+// 451: Setting a const char * variable may leak memory.
+// 509: Overloaded method shadowed by another one that Python can't tell apart.
+%warnfilter(509) meep::structure::structure;
+%warnfilter(509) meep::fields::get_eigenmode_coefficients;
+%warnfilter(451) meep::structure::outdir;
+%warnfilter(451) meep::fields_chunk::outdir;
+%warnfilter(325) meep::h5file::extending_s;
+%warnfilter(509) _get_eigenmode;
+
 %include "vec.i"
 %include "meep.hpp"
 
@@ -1940,6 +1984,7 @@ kpoint_list get_eigenmode_coefficients_and_kpoints(meep::fields *f, meep::dft_fl
 PyObject *_get_array_slice_dimensions(meep::fields *f, const meep::volume &where, size_t dims[3],
                                       bool collapse_empty_dimensions, bool snap_empty_dimensions,
                                       meep::component cgrid = Centered, PyObject *min_max_loc = NULL);
+PyObject *_get_array_metadata(meep::fields *f, const meep::volume &where);
 
 %ignore eps_func;
 %ignore inveps_func;
@@ -2145,7 +2190,8 @@ PyObject *_get_array_slice_dimensions(meep::fields *f, const meep::volume &where
         Animate2D
     )
     from .verbosity_mgr import (
-        Verbosity
+        Verbosity,
+        VerbosityLevel,
     )
     from .plasma_medium import (
         ColdPlasmaClosure,

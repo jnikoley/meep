@@ -1,14 +1,10 @@
 import meep as mp
 
-try:
-    import meep.adjoint as mpa
-except:
-    import adjoint as mpa
-
 import unittest
 
 import numpy as np
 from scipy.ndimage import gaussian_filter
+from utils import ApproxComparisonTestCase
 
 
 def compute_transmittance(matgrid_symmetry=False):
@@ -162,14 +158,12 @@ def compute_resonant_mode_2d(res, default_mat=False):
     h = mp.Harminv(mp.Hz, mp.Vector3(0.3718, -0.2076), fcen, df)
     sim.run(mp.after_sources(h), until_after_sources=200)
 
-    try:
-        for m in h.modes:
-            print(f"harminv:, {res}, {m.freq}, {m.Q}")
-        freq = h.modes[0].freq
-    except:
+    for m in h.modes:
+        print(f"harminv:, {res}, {m.freq}, {m.Q}")
+    if not h.modes:
         raise RuntimeError("No resonant modes found.")
 
-    return freq
+    return h.modes[0].freq
 
 
 def compute_resonant_mode_3d(use_matgrid=True):
@@ -238,17 +232,15 @@ def compute_resonant_mode_3d(use_matgrid=True):
 
     sim.run(mp.after_sources(h), until_after_sources=200)
 
-    try:
-        for m in h.modes:
-            print(f"harminv:, {resolution}, {m.freq}, {m.Q}")
-        freq = h.modes[0].freq
-    except:
+    for m in h.modes:
+        print(f"harminv:, {resolution}, {m.freq}, {m.Q}")
+    if not h.modes:
         raise RuntimeError("No resonant modes found.")
 
-    return freq
+    return h.modes[0].freq
 
 
-class TestMaterialGrid(unittest.TestCase):
+class TestMaterialGrid(ApproxComparisonTestCase):
     def test_subpixel_smoothing(self):
         # "exact" frequency computed using MaterialGrid at resolution = 300
         freq_ref = 0.29826813873225283
@@ -279,7 +271,7 @@ class TestMaterialGrid(unittest.TestCase):
     def test_symmetry(self):
         tran_nosym = compute_transmittance(False)
         tran_sym = compute_transmittance(True)
-        self.assertAlmostEqual(tran_nosym, tran_sym, places=5)
+        self.assertClose(tran_nosym, tran_sym, epsilon=1e-6)
 
 
 if __name__ == "__main__":

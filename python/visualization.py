@@ -14,9 +14,10 @@ from meep.simulation import Simulation, Volume
 
 ## Typing imports
 from matplotlib.axes import Axes
+from matplotlib.colors import Colormap
 from matplotlib.figure import Figure
-from typing import Callable, Union, Any, Tuple, List, Optional
-
+from typing import Union, Any, Tuple, List, Optional
+from collections.abc import Callable
 
 # ------------------------------------------------------- #
 # Visualization
@@ -54,13 +55,20 @@ default_field_parameters = {
 
 default_eps_parameters = {
     "interpolation": "spline36",
+    "interpolation_stage": "rgba",
     "cmap": "binary",
+    "cmap_negative": "YlOrBr",
     "alpha": 1.0,
     "contour": False,
     "contour_linewidth": 1,
     "frequency": None,
     "resolution": None,
     "colorbar": False,
+    "pec_color": "darkred",
+}
+
+default_eps_parameters_3D = {
+    "frequency": None,
 }
 
 default_colorbar_parameters = {
@@ -193,7 +201,7 @@ def place_label(
     y: float,
     centerx: float,
     centery: float,
-    label_parameters: Optional[dict] = None,
+    label_parameters: dict | None = None,
 ) -> Axes:
 
     if label_parameters is None:
@@ -263,7 +271,7 @@ def get_default_frequency(sim: Simulation) -> float:
 # Returns the intersection points of two Volumes.
 # Volumes must be a line, plane, or rectangular prism
 # (since they are volume objects)
-def intersect_volume_volume(volume1: Volume, volume2: Volume) -> List[Vector3]:
+def intersect_volume_volume(volume1: Volume, volume2: Volume) -> list[Vector3]:
     # volume1 ............... [volume]
     # volume2 ............... [volume]
 
@@ -329,7 +337,7 @@ def intersect_volume_volume(volume1: Volume, volume2: Volume) -> List[Vector3]:
 # Not only do we need to check for all of these possibilities, but we also need
 # to check if the user accidentally specifies a plane that stretches beyond the
 # simulation domain.
-def get_2D_dimensions(sim: Simulation, output_plane: Volume) -> Tuple[Vector3, Vector3]:
+def get_2D_dimensions(sim: Simulation, output_plane: Volume) -> tuple[Vector3, Vector3]:
     # Pull correct plane from user
     if output_plane:
         plane_center, plane_size = (output_plane.center, output_plane.size)
@@ -374,7 +382,7 @@ def get_2D_dimensions(sim: Simulation, output_plane: Volume) -> Tuple[Vector3, V
 
 def box_vertices(
     box_center: Vector3, box_size: Vector3, is_cylindrical: bool = False
-) -> Tuple[float, float, float, float, float, float]:
+) -> tuple[float, float, float, float, float, float]:
     # in cylindrical coordinates, radial (R) axis
     # is in the range (0,R) rather than (-R/2,+R/2)
     # as in Cartesian coordinates.
@@ -398,9 +406,9 @@ def plot_volume(
     sim: Simulation,
     ax: Axes,
     volume: Volume,
-    output_plane: Optional[Volume] = None,
-    plotting_parameters: Optional[dict] = None,
-    label: Optional[str] = None,
+    output_plane: Volume | None = None,
+    plotting_parameters: dict | None = None,
+    label: str | None = None,
 ) -> Axes:
     import matplotlib.patches as patches
     from matplotlib import pyplot as plt
@@ -556,20 +564,83 @@ def plot_volume(
     return ax
 
 
-def _add_colorbar(
-    ax: Axes,
-    cmap: str,
+def _get_colormap(cmap: str | Colormap) -> Colormap:
+    """Return a Colormap object given a colormap name or Colormap object."""
+    import matplotlib as mpl
+
+    if isinstance(cmap, Colormap):
+        return cmap
+    try:
+        return mpl.colormaps[cmap]  # matplotlib >= 3.5
+    except AttributeError:
+        return mpl.cm.get_cmap(cmap)  # matplotlib < 3.5
+
+
+def _eps_norm_and_cmap(
+    cmap: str | Colormap,
+    cmap_negative: str | Colormap,
     vmin: float,
     vmax: float,
-    default_label: Optional[str] = None,
-    colorbar_parameters: Optional[dict] = None,
+) -> tuple[Any, Colormap]:
+    """Return a (norm, colormap) pair for plotting the permittivity eps.
+
+    eps >= 1 is drawn with `cmap`, running from its low end (white for the
+    default 'binary') at eps = 1 to its high end at vmax. eps < 1, e.g. the
+    negative Re(eps) of a metal in the optical regime, is a qualitiatively
+    different regime and is drawn with the separate colormap `cmap_negative`,
+    running from its low end just below eps = 1 to its high end at vmin.
+    Vacuum (eps = 1) is thus the only permittivity drawn in the low-end color
+    of `cmap`. The two sides of eps = 1 are scaled independently so that
+    neither is washed out by the other.
+    """
+    import matplotlib as mpl
+
+    pos = _get_colormap(cmap)
+    if vmin >= 1:  # if all eps == 1, use an arbitrary upper limit
+        return mpl.colors.Normalize(vmin=1, vmax=vmax if vmax > 1 else 2), copy.copy(
+            pos
+        )
+
+    n = 256
+    neg = _get_colormap(cmap_negative)
+    neg_colors = neg(np.linspace(1, 0, n))  # high end at vmin -> low end near 1
+    name = f"{pos.name}_{neg.name}"
+
+    if vmax > 1:
+        # TwoSlopeNorm maps vmin -> 0, 1 -> 0.5 (exactly) and vmax -> 1. A
+        # value of exactly 0.5 indexes the first color of the upper half, i.e.
+        # the low end of `cmap`, where any eps < 1 falls in the lower half.
+        combined = mpl.colors.ListedColormap(
+            np.vstack((neg_colors, pos(np.linspace(0, 1, n)))), name=name
+        )
+        return mpl.colors.TwoSlopeNorm(vcenter=1, vmin=vmin, vmax=vmax), combined
+
+    # vmax <= 1: eps = 1 lies just above the range of the norm and is therefore
+    # drawn in the "over" color, set to the low end of `cmap`. The margin must
+    # exceed the roundoff error of the normalization (a single ulp below 1 is
+    # not enough) and is otherwise negligible.
+    negative_only = mpl.colors.ListedColormap(neg_colors, name=name).with_extremes(
+        over=pos(0.0)
+    )
+    vmax_norm = 1.0 - 1e-12 * (1.0 - vmin)
+    return mpl.colors.Normalize(vmin=vmin, vmax=vmax_norm), negative_only
+
+
+def _add_colorbar(
+    ax: Axes,
+    cmap: str | Colormap,
+    vmin: float,
+    vmax: float,
+    default_label: str | None = None,
+    colorbar_parameters: dict | None = None,
+    norm: Any | None = None,
 ) -> None:
     """Add a colorbar to the parent Figure of 'ax' by creating an additional Axes."""
     import matplotlib as mpl
     from mpl_toolkits.axes_grid1 import make_axes_locatable
 
     if colorbar_parameters is None:
-        colorbar_parameters = copy.deepcopy(default_colorbar_parameters)
+        colorbar_parameters = copy.copy(default_colorbar_parameters)
     else:
         colorbar_parameters = dict(default_colorbar_parameters, **colorbar_parameters)
 
@@ -578,10 +649,9 @@ def _add_colorbar(
         colorbar_parameters["label"] = default_label
 
     # Create a map between field/eps values and colors in the colormap.
-    # Note: cm.get_cmap() is deprecated for matplotlib>=3.6, use mpl.colormaps[cmap] instead if necessary.
     sm = mpl.cm.ScalarMappable(
-        norm=mpl.colors.Normalize(vmin, vmax),
-        cmap=mpl.cm.get_cmap(cmap),
+        norm=norm if norm is not None else mpl.colors.Normalize(vmin, vmax),
+        cmap=_get_colormap(cmap),
     )
 
     # Pop specific values out of colorbar params so user can add any kwargs to plt.colorbar
@@ -598,16 +668,16 @@ def _add_colorbar(
 
 def plot_eps(
     sim: Simulation,
-    ax: Optional[Axes] = None,
-    output_plane: Optional[Volume] = None,
-    eps_parameters: Optional[dict] = None,
-    colorbar_parameters: Optional[dict] = None,
-    frequency: Optional[float] = None,
+    ax: Axes | None = None,
+    output_plane: Volume | None = None,
+    eps_parameters: dict | None = None,
+    colorbar_parameters: dict | None = None,
+    frequency: float | None = None,
     label_geometry: bool = False,
-) -> Union[Axes, Any]:
+) -> Axes | Any:
     # consolidate plotting parameters
     if eps_parameters is None:
-        eps_parameters = default_eps_parameters
+        eps_parameters = copy.copy(default_eps_parameters)
     else:
         eps_parameters = dict(default_eps_parameters, **eps_parameters)
 
@@ -676,11 +746,40 @@ def plot_eps(
         if not ax:
             return eps_data
 
+        # Metals / perfect electric conductors have eps = -inf (see python/meep.i,
+        # where mp.inf is the sentinel 1e20), which would otherwise saturate the
+        # color scale. Mask them out so that the scale is set by the finite
+        # permittivities, and draw them in `pec_color` instead. Note that the
+        # default `pec_color` is deliberately not a gray: the default `cmap`
+        # ('binary') spans every gray, so a gray would be indistinguishable from
+        # some finite permittivity.
+        eps_data = np.ma.masked_where(
+            ~np.isfinite(eps_data) | (eps_data <= -mp.inf), eps_data
+        )
+        finite_eps = eps_data.compressed()
+        vmin = np.amin(finite_eps) if finite_eps.size else 1.0
+        vmax = np.amax(finite_eps) if finite_eps.size else 1.0
+
+        # Draw eps >= 1 with `cmap` and eps < 1 (e.g. the negative Re(eps) of
+        # dispersive metals) with `cmap_negative`, such that vacuum (eps = 1)
+        # is the only permittivity drawn in the low-end color of `cmap` (white
+        # for the default 'binary'). A user-specified norm/vmin/vmax takes
+        # precedence, in which case `cmap` alone is used.
+        if not any(k in eps_parameters for k in ("norm", "vmin", "vmax")):
+            norm, cmap = _eps_norm_and_cmap(
+                eps_parameters["cmap"], eps_parameters["cmap_negative"], vmin, vmax
+            )
+            eps_parameters["norm"] = norm
+        else:
+            cmap = copy.copy(_get_colormap(eps_parameters["cmap"]))
+        cmap.set_bad(color=eps_parameters["pec_color"])
+        eps_parameters["cmap"] = cmap
+
         if eps_parameters["contour"]:
             ax.contour(
                 eps_data,
                 0,
-                levels=np.unique(eps_data),
+                levels=np.unique(eps_data.compressed()),
                 colors="black",
                 origin="upper",
                 extent=extent,
@@ -693,10 +792,11 @@ def plot_eps(
             _add_colorbar(
                 ax=ax,
                 cmap=eps_parameters["cmap"],
-                vmin=np.amin(eps_data),
-                vmax=np.amax(eps_data),
+                vmin=eps_parameters.get("vmin", vmin),
+                vmax=eps_parameters.get("vmax", vmax),
                 default_label=r"$\epsilon_r$",
                 colorbar_parameters=colorbar_parameters,
+                norm=eps_parameters.get("norm"),
             )
 
         if label_geometry:
@@ -793,8 +893,8 @@ def get_boundary_volumes(
 def plot_boundaries(
     sim: Simulation,
     ax: Axes,
-    output_plane: Optional[Volume] = None,
-    boundary_parameters: Optional[dict] = None,
+    output_plane: Volume | None = None,
+    boundary_parameters: dict | None = None,
 ) -> Axes:
     # consolidate plotting parameters
     if boundary_parameters is None:
@@ -857,9 +957,9 @@ def plot_boundaries(
 def plot_sources(
     sim: Simulation,
     ax: Axes,
-    output_plane: Optional[Volume] = None,
+    output_plane: Volume | None = None,
     labels: bool = False,
-    source_parameters: Optional[dict] = None,
+    source_parameters: dict | None = None,
 ) -> Axes:
     # consolidate plotting parameters
     if source_parameters is None:
@@ -885,9 +985,9 @@ def plot_sources(
 def plot_monitors(
     sim: Simulation,
     ax: Axes,
-    output_plane: Optional[Volume] = None,
+    output_plane: Volume | None = None,
     labels: bool = False,
-    monitor_parameters: Optional[dict] = None,
+    monitor_parameters: dict | None = None,
 ) -> Axes:
     # consolidate plotting parameters
     if monitor_parameters is None:
@@ -913,12 +1013,12 @@ def plot_monitors(
 
 def plot_fields(
     sim: Simulation,
-    ax: Optional[Axes] = None,
+    ax: Axes | None = None,
     fields: Optional = None,
-    output_plane: Optional[Volume] = None,
-    field_parameters: Optional[dict] = None,
-    colorbar_parameters: Optional[dict] = None,
-) -> Union[Axes, Any]:
+    output_plane: Volume | None = None,
+    field_parameters: dict | None = None,
+    colorbar_parameters: dict | None = None,
+) -> Axes | Any:
     components = {
         mp.Ex,
         mp.Ey,
@@ -1024,7 +1124,7 @@ def plot_fields(
 _1d_non_artist_keys = ("label", "frequency", "resolution")
 
 
-def artist_kwargs(plotting_parameters: dict, label: Optional[str] = None) -> dict:
+def artist_kwargs(plotting_parameters: dict, label: str | None = None) -> dict:
     """Returns the `matplotlib` keyword arguments of a 1D plotting-parameter dict.
 
     A `label` is only attached to the first artist of a given type so that
@@ -1041,7 +1141,7 @@ def artist_kwargs(plotting_parameters: dict, label: Optional[str] = None) -> dic
     return kwargs
 
 
-def _label_once(labels_used: set, label: str) -> Optional[str]:
+def _label_once(labels_used: set, label: str) -> str | None:
     """Returns `label` the first time it is requested and `None` thereafter."""
     if label in labels_used:
         return None
@@ -1050,7 +1150,7 @@ def _label_once(labels_used: set, label: str) -> Optional[str]:
     return label
 
 
-def get_1D_dimensions(sim: Simulation) -> Tuple[float, float]:
+def get_1D_dimensions(sim: Simulation) -> tuple[float, float]:
     """Returns the endpoints (zmin, zmax) of the cell of a 1D simulation."""
     if sim.is_cylindrical or (sim.cell_size.x != 0) or (sim.cell_size.y != 0):
         raise ValueError(
@@ -1067,12 +1167,12 @@ def get_1D_dimensions(sim: Simulation) -> Tuple[float, float]:
 def plot_1d_index(
     sim: Simulation,
     ax: Axes,
-    index_parameters: Optional[dict] = None,
-    frequency: Optional[float] = None,
-) -> Union[Axes, Any]:
+    index_parameters: dict | None = None,
+    frequency: float | None = None,
+) -> Axes | Any:
     """Plots the refractive-index profile n(z) of a 1D simulation."""
     if index_parameters is None:
-        index_parameters = default_1d_index_parameters
+        index_parameters = copy.copy(default_1d_index_parameters)
     else:
         index_parameters = dict(default_1d_index_parameters, **index_parameters)
 
@@ -1120,7 +1220,7 @@ def plot_1d_index(
 def plot_1d_boundaries(
     sim: Simulation,
     ax: Axes,
-    pml_parameters: Optional[dict] = None,
+    pml_parameters: dict | None = None,
 ) -> Axes:
     """Shades the PML (and `Absorber`) regions of a 1D simulation."""
     if pml_parameters is None:
@@ -1170,7 +1270,7 @@ def plot_1d_boundaries(
 def plot_1d_pec(
     sim: Simulation,
     ax: Axes,
-    pec_parameters: Optional[dict] = None,
+    pec_parameters: dict | None = None,
 ) -> Axes:
     """Draws the PEC (metallic) walls, if any, of a 1D simulation."""
     if pec_parameters is None:
@@ -1207,7 +1307,7 @@ def plot_1d_pec(
 def plot_1d_sources(
     sim: Simulation,
     ax: Axes,
-    source_parameters: Optional[dict] = None,
+    source_parameters: dict | None = None,
 ) -> Axes:
     """Draws the sources of a 1D simulation."""
     if source_parameters is None:
@@ -1228,7 +1328,7 @@ def plot_1d_sources(
 def plot_1d_monitors(
     sim: Simulation,
     ax: Axes,
-    monitor_parameters: Optional[dict] = None,
+    monitor_parameters: dict | None = None,
 ) -> Axes:
     """Draws the DFT monitors of a 1D simulation."""
     if monitor_parameters is None:
@@ -1272,14 +1372,14 @@ def _plot_1d_object(
 
 def plot1D(
     sim: Simulation,
-    ax: Optional[Axes] = None,
-    frequency: Optional[float] = None,
-    index_parameters: Optional[dict] = None,
-    pml_parameters: Optional[dict] = None,
-    pec_parameters: Optional[dict] = None,
-    source_parameters: Optional[dict] = None,
-    monitor_parameters: Optional[dict] = None,
-    legend_parameters: Optional[dict] = None,
+    ax: Axes | None = None,
+    frequency: float | None = None,
+    index_parameters: dict | None = None,
+    pml_parameters: dict | None = None,
+    pec_parameters: dict | None = None,
+    source_parameters: dict | None = None,
+    monitor_parameters: dict | None = None,
+    legend_parameters: dict | None = None,
     show_index: bool = True,
     show_boundary_layers: bool = True,
     show_pec: bool = True,
@@ -1347,18 +1447,18 @@ def plot1D(
 
 def plot2D(
     sim: Simulation,
-    ax: Optional[Axes] = None,
-    output_plane: Optional[Volume] = None,
+    ax: Axes | None = None,
+    output_plane: Volume | None = None,
     fields: Optional = None,
     labels: bool = False,
     label_geometry: bool = False,
-    eps_parameters: Optional[dict] = None,
-    boundary_parameters: Optional[dict] = None,
-    source_parameters: Optional[dict] = None,
-    monitor_parameters: Optional[dict] = None,
-    field_parameters: Optional[dict] = None,
-    colorbar_parameters: Optional[dict] = None,
-    frequency: Optional[float] = None,
+    eps_parameters: dict | None = None,
+    boundary_parameters: dict | None = None,
+    source_parameters: dict | None = None,
+    monitor_parameters: dict | None = None,
+    field_parameters: dict | None = None,
+    colorbar_parameters: dict | None = None,
+    frequency: float | None = None,
     show_epsilon: bool = True,
     show_sources: bool = True,
     show_monitors: bool = True,
@@ -1489,7 +1589,47 @@ CELL_COLOR_3D = None
 CELL_EDGE_COLOR_3D: tuple[float, float, float, float] = (0.75, 0.75, 0.75, 1)  # gray
 
 
-def plot3D(sim, save_to_image: bool = False, image_name: str = "sim.png", **kwargs):
+def plot3D(
+    sim,
+    save_to_image: bool = False,
+    image_name: str = "sim.png",
+    backend: str = "native",
+    html_name: str | None = None,
+    nlevels: int | None = None,
+    eps_parameters: dict | None = None,
+    **kwargs,
+):
+    if backend == "native" and html_name is not None:
+        backend = "html"
+
+    if eps_parameters is None:
+        eps_parameters = copy.copy(default_eps_parameters_3D)
+    else:
+        eps_parameters = dict(default_eps_parameters_3D, **eps_parameters)
+
+    # Determine a frequency to plot all epsilon
+    if eps_parameters["frequency"] is None:
+        eps_parameters["frequency"] = get_default_frequency(sim)
+
+    if backend == "html":
+        if save_to_image:
+            raise ValueError(
+                "save_to_image is only supported by the 'native' (vispy) backend. "
+                "Use html_name=... to write the interactive viewer to a file."
+            )
+        return _plot3D_plotly(
+            sim,
+            html_name=html_name,
+            nlevels=nlevels,
+            frequency=eps_parameters["frequency"],
+            **kwargs,
+        )
+
+    if backend != "native":
+        raise ValueError(
+            f"unknown plot3D backend '{backend}': expected 'native' or 'html'."
+        )
+
     from vispy.scene.visuals import Box, Mesh
     from vispy.scene import SceneCanvas, transforms
 
@@ -1523,12 +1663,15 @@ def plot3D(sim, save_to_image: bool = False, image_name: str = "sim.png", **kwar
     ztics = np.linspace(zmin, zmax, Nz)
 
     # Get eps for geometry
-    eps_data = np.round(np.real(sim.get_epsilon_grid(xtics, ytics, ztics)), 2)
+    eps_data = np.round(
+        np.real(sim.get_epsilon_grid(xtics, ytics, ztics, eps_parameters["frequency"])),
+        2,
+    )
 
-    unique = np.unique(np.abs(eps_data)).tolist()
-
-    # Remove background material
-    unique.remove(np.round(np.abs(np.asarray(sim.default_material.epsilon_diag)), 2)[0])
+    # Remove the background material and bound the number of surfaces for
+    # continuously varying (for example, grayscale MaterialGrid) structures.
+    background = _background_epsilon(sim, eps_parameters["frequency"])
+    unique = _epsilon_levels(eps_data, background, nlevels)
 
     mesh_midpoint = (sim_size[0] / 2, sim_size[1] / 2, sim_size[2] / 2)
 
@@ -1675,6 +1818,410 @@ def _build_3d_pml(width: Vector3, translate: Vector3):
     box.transform.translate(tuple(translate))
 
     return box
+
+
+# ------------------------------------------------------- #
+# Browser-embeddable 3D viewer (plotly backend for `plot3D`)
+# ------------------------------------------------------- #
+
+# vertices of a unit cube centered on the origin, ordered so that
+# 0-3 are the -z face (counterclockwise) and 4-7 the matching +z face.
+_UNIT_BOX_VERTICES = np.array(
+    [
+        [-0.5, -0.5, -0.5],
+        [+0.5, -0.5, -0.5],
+        [+0.5, +0.5, -0.5],
+        [-0.5, +0.5, -0.5],
+        [-0.5, -0.5, +0.5],
+        [+0.5, -0.5, +0.5],
+        [+0.5, +0.5, +0.5],
+        [-0.5, +0.5, +0.5],
+    ]
+)
+
+# the twelve triangles tiling the six faces of the cube above
+_UNIT_BOX_FACES = np.array(
+    [
+        [0, 1, 2],
+        [0, 2, 3],  # -z
+        [4, 6, 5],
+        [4, 7, 6],  # +z
+        [0, 5, 1],
+        [0, 4, 5],  # -y
+        [2, 6, 7],
+        [2, 7, 3],  # +y
+        [1, 5, 6],
+        [1, 6, 2],  # +x
+        [0, 3, 7],
+        [0, 7, 4],  # -x
+    ]
+)
+
+# the twelve edges of the cube above, as pairs of vertex indices
+_UNIT_BOX_EDGES = (
+    (0, 1),
+    (1, 2),
+    (2, 3),
+    (3, 0),
+    (4, 5),
+    (5, 6),
+    (6, 7),
+    (7, 4),
+    (0, 4),
+    (1, 5),
+    (2, 6),
+    (3, 7),
+)
+
+
+def _rgb_str(color: tuple[float, ...]) -> str:
+    """Converts a normalized RGB(A) tuple to a plotly 'rgb(...)' string."""
+    r, g, b = (int(round(255 * component)) for component in color[:3])
+    return f"rgb({r}, {g}, {b})"
+
+
+def _box_corners(center, size) -> np.ndarray:
+    """Returns the eight corners of an axis-aligned box in physical units."""
+    # `tuple` rather than `np.asarray` because Vector3.__array__ takes no dtype
+    return _UNIT_BOX_VERTICES * np.array(tuple(size), dtype=float) + np.array(
+        tuple(center), dtype=float
+    )
+
+
+def _box_mesh_trace(
+    center,
+    size,
+    color,
+    label: str,
+    group: str,
+    showlegend: bool = True,
+    opacity: float = 1.0,
+):
+    """Builds a solid `Mesh3d` box. Degenerate (zero-thickness) boxes render as planes."""
+    import plotly.graph_objects as go
+
+    corners = _box_corners(center, size)
+
+    return go.Mesh3d(
+        x=corners[:, 0],
+        y=corners[:, 1],
+        z=corners[:, 2],
+        i=_UNIT_BOX_FACES[:, 0],
+        j=_UNIT_BOX_FACES[:, 1],
+        k=_UNIT_BOX_FACES[:, 2],
+        color=_rgb_str(color),
+        opacity=opacity,
+        flatshading=True,
+        # `name` labels the legend and `hovertext` the individual box, so that a
+        # cell with many monitors toggles them as one group but still identifies
+        # them separately on hover
+        name=group,
+        legendgroup=group,
+        showlegend=showlegend,
+        hovertext=label,
+        hoverinfo="text",
+    )
+
+
+def _box_wireframe_trace(boxes, color, name: str, width: float = 2.0, dash=None):
+    """
+    Draws the edges of one or more boxes as a single `Scatter3d` trace. Wireframes
+    avoid the depth-sorting artifacts that plotly exhibits when translucent surfaces
+    overlap, which is otherwise unavoidable for nested PML layers.
+    """
+    import plotly.graph_objects as go
+
+    x, y, z = [], [], []
+    for center, size in boxes:
+        corners = _box_corners(center, size)
+        for start, end in _UNIT_BOX_EDGES:
+            x += [corners[start, 0], corners[end, 0], None]
+            y += [corners[start, 1], corners[end, 1], None]
+            z += [corners[start, 2], corners[end, 2], None]
+
+    return go.Scatter3d(
+        x=x,
+        y=y,
+        z=z,
+        mode="lines",
+        line=dict(color=_rgb_str(color), width=width, dash=dash),
+        hoverinfo="skip",
+        name=name,
+        showlegend=True,
+        legendgroup=name,
+    )
+
+
+def _epsilon_levels(
+    eps_data: np.ndarray, background: float | None, nlevels: int | None
+) -> list[float]:
+    """Returns at most ``nlevels`` evenly distributed material values."""
+    if nlevels is None:
+        nlevels = 10
+    if (
+        isinstance(nlevels, (bool, np.bool_))
+        or not isinstance(nlevels, (int, np.integer))
+        or nlevels < 1
+    ):
+        raise ValueError("nlevels must be a positive integer or None")
+
+    levels = np.unique(np.abs(eps_data))
+    if background is not None:
+        levels = levels[levels != background]
+    if len(levels) <= nlevels:
+        return levels.tolist()
+
+    indices = np.rint(np.linspace(0, len(levels) - 1, nlevels)).astype(int)
+    return levels[indices].tolist()
+
+
+def _background_epsilon(sim, frequency: float) -> float | None:
+    """
+    Returns the permittivity of the background material at `frequency`, rounded
+    and made positive as for the samples of `get_epsilon_grid`, or None for
+    materials without a scalar permittivity (a MaterialGrid, say).
+    """
+    material = sim.default_material
+    epsilon_diag = getattr(material, "epsilon_diag", None)
+    if epsilon_diag is None:
+        return None
+    eps = epsilon_diag.x
+    if frequency != 0:
+        try:
+            # the trace, as computed by get_epsilon_grid
+            eps = np.real(np.trace(material.epsilon(frequency))) / 3
+        except ValueError:
+            # frequency is outside the material's valid_freq_range
+            pass
+    return round(abs(eps), 2)
+
+
+def _epsilon_isosurfaces(
+    sim,
+    grid_resolution: float,
+    max_grid_points: int,
+    nlevels: int | None = None,
+    frequency: float = 0,
+):
+    """
+    Extracts one isosurface per distinct permittivity in the cell, excluding the
+    background material. Returns a list of (eps, vertices, faces) with the vertices
+    in physical (not index) coordinates.
+
+    The sampling grid is capped at `max_grid_points` because, unlike the native
+    backend, every vertex is serialized into the HTML document.
+    """
+    try:
+        from skimage.measure import marching_cubes
+    except ImportError:
+        from skimage.measure import marching_cubes_lewiner as marching_cubes
+
+    xmin, xmax, ymin, ymax, zmin, zmax = mp.visualization.box_vertices(
+        sim.geometry_center, sim.cell_size, sim.is_cylindrical
+    )
+    extents = np.array([xmax - xmin, ymax - ymin, zmax - zmin], dtype=float)
+
+    counts = np.maximum(np.round(extents * grid_resolution).astype(int) + 1, 2)
+    if np.prod(counts.astype(float)) > max_grid_points:
+        # shrink every axis by a common factor so the aspect ratio is preserved
+        shrink = (max_grid_points / np.prod(counts.astype(float))) ** (1 / 3)
+        counts = np.maximum((counts * shrink).astype(int), 2)
+
+    tics = [
+        np.linspace(lo, hi, n)
+        for (lo, hi), n in zip(
+            ((xmin, xmax), (ymin, ymax), (zmin, zmax)),
+            counts,
+        )
+    ]
+    eps_data = np.round(np.real(sim.get_epsilon_grid(*tics, frequency)), 2)
+
+    # the background is drawn as empty space rather than as a solid. Materials
+    # without a scalar permittivity (a MaterialGrid, say) have no value to skip.
+    background = _background_epsilon(sim, frequency)
+    unique = _epsilon_levels(eps_data, background, nlevels)
+
+    # spacing between adjacent samples, so marching cubes emits physical lengths
+    spacing = tuple(extents / (counts - 1))
+    origin = np.array([xmin, ymin, zmin])
+
+    isosurfaces = []
+    for eps in unique:
+        mask = np.asarray(np.abs(eps_data) == eps).astype(float)
+        try:
+            vertices, faces = marching_cubes(mask, 0.5, spacing=spacing)[:2]
+        except (RuntimeError, ValueError):
+            # a material occupying fewer than two samples across yields no surface
+            continue
+        isosurfaces.append((eps, vertices + origin, faces))
+
+    return isosurfaces
+
+
+def _plot3D_plotly(
+    sim,
+    html_name: str | None = None,
+    grid_resolution: float | None = None,
+    max_grid_points: int = 96**3,
+    nlevels: int | None = None,
+    frequency: float = 0,
+    opacity: float = 0.85,
+    azimuth: float = 45,
+    elevation: float = 10,
+    zoom: float = 1.0,
+    title: str | None = None,
+    include_plotlyjs: bool | str = True,
+    show: bool = True,
+):
+    """
+    Renders the simulation cell as an interactive plotly scene supporting rotate,
+    pan, and zoom in any browser. See `Simulation.plot3D` for the argument reference.
+    """
+    import plotly.graph_objects as go
+
+    if sim.structure is None:
+        sim.init_sim()
+
+    # A collapsed axis renders as a degenerate scene rather than failing: the
+    # isosurfaces are flattened into the plane (their sample spacing along that
+    # axis is zero) while the sources and monitors keep their own extents and
+    # stick out of the cell. Refused instead of drawing something misleading.
+    if any(extent == 0 for extent in sim.cell_size):
+        raise ValueError(
+            f"plot3D requires a 3D cell, but cell_size is {sim.cell_size}. "
+            "Use plot2D to plot a cell with a zero-length dimension."
+        )
+
+    traces = []
+
+    # Build geometry
+    isosurfaces = _epsilon_isosurfaces(
+        sim,
+        sim.resolution if grid_resolution is None else grid_resolution,
+        max_grid_points,
+        nlevels,
+        frequency,
+    )
+    for i, (eps, vertices, faces) in enumerate(isosurfaces):
+        # Darker shades for the higher-index materials, as in the native backend,
+        # but bounded away from black: an unlit surface shows no shading at all,
+        # which is what conveys the shape of the geometry here.
+        shade = 0.7 if len(isosurfaces) == 1 else 0.7 - 0.5 * i / (len(isosurfaces) - 1)
+        traces.append(
+            go.Mesh3d(
+                x=vertices[:, 0],
+                y=vertices[:, 1],
+                z=vertices[:, 2],
+                i=faces[:, 0],
+                j=faces[:, 1],
+                k=faces[:, 2],
+                color=_rgb_str((shade, shade, shade)),
+                opacity=opacity,
+                flatshading=False,
+                lighting=dict(ambient=0.45, diffuse=0.8, specular=0.3, roughness=0.4),
+                lightposition=dict(x=0, y=0, z=-1e4),
+                hoverinfo="name",
+                name=f"ε = {eps:g}",
+                showlegend=True,
+            )
+        )
+
+    # Build sources
+    for i, source in enumerate(sim.sources):
+        traces.append(
+            _box_mesh_trace(
+                source.center,
+                source.size,
+                SOURCE_COLOR_3D,
+                f"source {i}" if len(sim.sources) > 1 else "source",
+                group="sources",
+                showlegend=(i == 0),
+            )
+        )
+
+    # Build monitors
+    regions = [reg for mon in sim.dft_objects for reg in mon.regions]
+    for i, reg in enumerate(regions):
+        traces.append(
+            _box_mesh_trace(
+                reg.center,
+                reg.size,
+                MONITOR_COLOR_3D,
+                f"monitor {i}" if len(regions) > 1 else "monitor",
+                group="monitors",
+                showlegend=(i == 0),
+            )
+        )
+
+    # Build boundary regions
+    import itertools
+
+    pml_boxes = []
+    for boundary in sim.boundary_layers:
+        if (
+            boundary.direction == mp.ALL and boundary.side == mp.ALL
+        ):  # same boundary everywhere
+            sides = itertools.product([mp.X, mp.Y, mp.Z], [mp.Low, mp.High])
+        elif boundary.side == mp.ALL:  # same boundary on both sides
+            sides = [(boundary.direction, side) for side in (mp.Low, mp.High)]
+        else:  # boundary on just one side
+            sides = [(boundary.direction, boundary.side)]
+
+        for direction, side in sides:
+            vol = get_boundary_volumes(sim, boundary.thickness, direction, side)
+            pml_boxes.append((vol.center, vol.size))
+
+    if pml_boxes:
+        traces.append(_box_wireframe_trace(pml_boxes, BOUNDARY_COLOR_3D, "PML"))
+
+    # Add simulation cell volume
+    traces.append(
+        _box_wireframe_trace(
+            [(sim.geometry_center, sim.cell_size)],
+            CELL_EDGE_COLOR_3D,
+            "cell",
+            width=3,
+        )
+    )
+
+    fig = go.Figure(data=traces)
+
+    # Camera options: convert the turntable angles used by the native backend into
+    # the normalized eye position that plotly expects.
+    radius = 2.2 / zoom
+    azimuth_rad, elevation_rad = np.radians(azimuth), np.radians(elevation)
+    eye = dict(
+        x=radius * np.cos(elevation_rad) * np.cos(azimuth_rad),
+        y=radius * np.cos(elevation_rad) * np.sin(azimuth_rad),
+        z=radius * np.sin(elevation_rad),
+    )
+
+    fig.update_layout(
+        title=title,
+        margin=dict(l=0, r=0, t=30 if title else 0, b=0),
+        # centered vertically so the top entry is not hidden by the modebar
+        legend=dict(itemsizing="constant", yanchor="middle", y=0.5),
+        scene=dict(
+            xaxis_title="x",
+            yaxis_title="y",
+            zaxis_title="z",
+            # 'data' keeps the cell from being stretched to a cube
+            aspectmode="data",
+            # left-drag orbits about the vertical axis; right-drag pans
+            dragmode="turntable",
+            camera=dict(eye=eye, up=dict(x=0, y=0, z=1)),
+        ),
+    )
+
+    if not mp.am_master():
+        return fig
+
+    if html_name is not None:
+        fig.write_html(html_name, include_plotlyjs=include_plotlyjs, auto_open=False)
+    elif show:
+        fig.show()
+
+    return fig
 
 
 def visualize_chunks(sim: Simulation):
@@ -1862,12 +2409,12 @@ class Animate2D:
 
     def __init__(
         self,
-        sim: Optional[Simulation] = None,
+        sim: Simulation | None = None,
         fields: Optional = None,
-        f: Optional[Figure] = None,
+        f: Figure | None = None,
         realtime: bool = False,
         normalize: bool = False,
-        plot_modifiers: Optional[list] = None,
+        plot_modifiers: list | None = None,
         update_epsilon: bool = False,
         nb: bool = False,
         **customization_args,
@@ -2034,7 +2581,7 @@ class Animate2D:
             return
 
     @property
-    def frame_size(self) -> Tuple[int, int]:
+    def frame_size(self) -> tuple[int, int]:
         # A tuple ``(width, height)`` in pixels of a movie frame.
         # modified from matplotlib library
         w, h = self.f.get_size_inches()

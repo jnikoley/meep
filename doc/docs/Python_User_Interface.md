@@ -2,9 +2,17 @@
 # Python User Interface
 ---
 
-This page is a listing of the functions exposed by the Python interface. For a gentler introduction, see [Tutorial/Basics](Python_Tutorials/Basics.md). Note that this page is not a complete listing of all functions. In particular, because of the [SWIG wrappers](#swig-wrappers), every function in the C++ interface is accessible from the Python module, but not all of these functions are documented or intended for end users. See also the instructions for [Parallel Meep](Parallel_Meep.md).
+This page is the reference for Meep's Python interface: the classes, functions, and constants provided by the `meep` module. If you are new to Meep, start with the [Basics tutorial](Python_Tutorials/Basics.md). For running simulations on multiple processors, see [Parallel Meep](Parallel_Meep.md).
 
-The Python API functions and classes can be found in the `meep` module, which should be installed in your Python system by Meep's `make install` script. If you installed into a nonstandard location (e.g. your home directory), you may need to set the `PYTHONPATH` environment variable as documented in [Building From Source](Build_From_Source.md#building-from-source). You typically import the `meep` module in Python via `import meep as mp`.
+The `meep` module is distributed as the `pymeep` package, which can be installed from [Conda](Installation.md#conda-packages) or [PyPI](Installation.md#pypi-packages) (`pip install pymeep`). See [Installation](Installation.md) for details. If you built Meep from source into a nonstandard location (e.g., your home directory), you may need to add that location to the `PYTHONPATH` environment variable. By convention, the module is imported as
+
+```python
+import meep as mp
+```
+
+and the examples throughout this documentation use the `mp.` prefix.
+
+This page documents the high-level interface intended for end users and is not an exhaustive listing. Because the Python module is generated from the C++ library using [SWIG](#swig-wrappers), the functions of the C++ interface are also accessible from Python, but most of them are internal and not documented here.
 
 [TOC]
 
@@ -238,7 +246,8 @@ Python. `Vector3` is a `meep` class.
   `kz_2d="real/imag"`, saves an additional factor of two by storing some field
   components as purely real and some as purely imaginary in a "real" field, but
   this option requires some care to use. See [2d Cell with Out-of-Plane
-  Wavevector](2d_Cell_Special_kz.md).
+  Wavevector](2d_Cell_Special_kz.md). Since it uses real fields, it cannot be
+  combined with `force_complex_fields=True`.
 
 + **`ensure_periodicity` [ `boolean` ]** — If `True` (the default) *and* if the
   boundary conditions are periodic (`k_point` is not `False`), then the geometric
@@ -2641,6 +2650,17 @@ def load_structure(fname=None, single_parallel_file=True):
 
 Loads a structure from the file `fname`.
 
+The structure must already be initialized: the raw material data in `fname` is
+read into the existing grid rather than used to build a new one. This means the
+`Simulation` doing the loading must be constructed with the same `cell_size`,
+`resolution`, `dimensions`, and `geometry_center` as the one that called
+`dump_structure`, and with a chunk decomposition that matches (same
+`chunk_layout`, `boundary_layers`, `symmetries`, and number of MPI processes).
+Note in particular that a cell which is not an integer number of pixels is
+rounded to the nearest pixel when the grid is created, so it is the *rounded*
+grid that has to agree. `fname` records the grid it was dumped with, and a
+mismatch raises a `RuntimeError` rather than silently loading the wrong data.
+
 </div>
 
 </div>
@@ -3037,7 +3057,16 @@ to be called on all processes, but only generates a plot on the master process.
 * `eps_parameters`: a `dict` of optional plotting parameters that override the
   default parameters for the geometry.
     - `interpolation='spline36'`: interpolation algorithm used to upsample the pixels.
-    - `cmap='binary'`: the color map of the geometry
+    - `interpolation_stage='rgba'`: whether the interpolation is applied to the colors
+      (`'rgba'`) or to the permittivity values before they are mapped to colors (`'data'`).
+      Interpolating the permittivity overshoots at sharp interfaces and produces spurious
+      values (e.g., below 1 next to vacuum) that are drawn in the wrong colors.
+    - `cmap='binary'`: the color map of the geometry for permittivities $\varepsilon \geq 1$.
+      Vacuum ($\varepsilon = 1$) is drawn in the low-end color of `cmap` (white for `'binary'`).
+    - `cmap_negative='YlOrBr'`: the color map for permittivities $\varepsilon < 1$, such as
+      the negative real part of the permittivity of a metal at optical frequencies. Its
+      low end is used just below $\varepsilon = 1$ and its high end at the smallest permittivity.
+      Ignored if `norm`, `vmin`, or `vmax` is specified.
     - `alpha=1.0`: transparency of geometry
     - `contour=False`: if `True`, plot a contour of the geometry rather than its image
     - `contour_linewidth=1`: line width of the contour lines if `contour=True`
@@ -3048,6 +3077,10 @@ to be called on all processes, but only generates a plot on the master process.
     - `resolution=None`: the resolution of the $\varepsilon$ grid. Defaults to the
       `resolution` of the `Simulation` object.
     - `colorbar=False`: whether to add a colorbar to the plot's parent Figure based on epsilon values.
+    - `pec_color='darkred'`: the color used to draw perfect metals / perfect
+      electric conductors, whose permittivity is $-\infty$. Drawing these
+      separately keeps them from saturating the color scale of the
+      finite-permittivity materials.
 * `boundary_parameters`: a `dict` of optional plotting parameters that override
   the default parameters for the boundary layers.
     - `alpha=1.0`: transparency of boundary layers
@@ -3114,22 +3147,74 @@ ipympl to be installed.
 ```python
 def plot3D(save_to_image=False,
            image_name='sim.png',
+           backend='native',
+           html_name=None,
+           nlevels=None,
+           eps_parameters=None,
            **kwargs):
 ```
 
 <div class="method_docstring" markdown="1">
 
-Uses vispy to render a 3D scene of the simulation object. The simulation object must be 3D.
-Can also be embedded in Jupyter notebooks.
+Renders a 3D scene of the simulation object. The simulation object must be 3D.
 
-Args:
-    save_to_image: if True, saves the image to a file
-    image_name: the name of the image file to save to
+Two backends are available:
 
-kwargs: Camera settings.
-    scale_factor: float, camera zoom factor
-    azimuth: float, azimuthal angle in degrees
-    elevation: float, elevation angle in degrees
+* `"native"` (default) uses [vispy](https://vispy.org) to open an interactive
+  OpenGL window on the desktop, and is the only backend that supports
+  `save_to_image`.
+
+* `"html"` uses [plotly](https://plotly.com/python) to build a viewer that
+  supports rotate (left-drag), pan (right-drag), and zoom (scroll) inside a
+  browser. Individual classes of object — each material, the sources, the
+  monitors, the PML, and the cell — can be toggled from the legend. Passing
+  `html_name` writes a self-contained HTML document that can be opened
+  directly or embedded in a page using an `iframe` object, and implies
+  `backend="html"`. Without `html_name` the figure is displayed inline when
+  running under Jupyter and in a new browser tab otherwise.
+
+**Parameters:**
+
+* `save_to_image`: if True, saves the image to a file. `"native"` backend only.
+* `image_name`: the name of the image file to save to.
+* `backend`: `"native"` or `"html"`.
+* `html_name`: path of the HTML document to write. Implies `backend="html"`.
+* `nlevels`: maximum number of material isosurfaces. If `None`, at most 10
+    evenly distributed material levels are rendered. Fewer are used when the
+    structure has fewer distinct non-background levels.
+* `eps_parameters`: a `dict` of optional parameters that override the
+    default parameters for the geometry.
+    - `frequency=None`: for materials with a [frequency-dependent
+      permittivity](Materials.md#material-dispersion) $\varepsilon(f)$, specifies the
+      frequency $f$ (in Meep units) of the real part of the permittivity to use in the
+      plot. Defaults to the `frequency` parameter of the [Source](#source) object.
+
+**kwargs for the `"native"` backend: Camera settings.**
+
+* `scale_factor`: float, camera zoom factor
+* `azimuth`: float, azimuthal angle in degrees
+* `elevation`: float, elevation angle in degrees
+
+**kwargs for the `"html"` backend:**
+
+* `grid_resolution`: float, samples per unit length used to extract the
+    material isosurfaces. Defaults to the simulation resolution.
+* `max_grid_points`: int, upper bound on the total number of samples. The
+    sampling grid is scaled down uniformly if `grid_resolution` would
+    exceed it, since every vertex is serialized into the document.
+* `opacity`: float, opacity of the material isosurfaces. Note that plotly
+    depth-sorts translucent surfaces per-trace rather than per-fragment,
+    so pass 1.0 if overlapping materials render incorrectly.
+* `azimuth`: float, azimuthal angle in degrees
+* `elevation`: float, elevation angle in degrees,
+* `zoom`: float, camera zoom factor; larger is closer
+* `title`: str, title drawn above the scene
+* `include_plotlyjs`: bool or str, how plotly.js is bundled into the HTML.
+    True (default) inlines it, making the document self-contained but
+    adding several MB; `"cdn"` loads it from the network instead.
+* `show`: bool, whether to display the figure when `html_name` is not given
+
+Returns the vispy canvas or the plotly `Figure`, depending on the backend.
 
 </div>
 
@@ -4033,10 +4118,11 @@ The output functions described above write the data for the fields and materials
 <div class="class_members" markdown="1">
 
 ```python
-def get_array(component=None,
+def get_array(component,
               vol=None,
               center=None,
               size=None,
+              *,
               cmplx=None,
               arr=None,
               frequency=0,
@@ -4063,13 +4149,20 @@ using a bilinear interpolation of the nearest Yee-grid points.
 + **`cmplx` [ `boolean` ]** — If `True`, return complex-valued data otherwise return
   real-valued data (default).
 
-+ **`arr` [ `numpy.ndarray` ]** — Optional parameter to pass a pre-allocated NumPy array of the correct size and
-  type (either `numpy.float32` or `numpy.float64` depending on the [floating-point precision
-  of the fields and materials](Build_From_Source.md#floating-point-precision-of-the-fields-and-materials-arrays))
-  which will be overwritten with the field/material data instead of allocating a
-  new array.  Normally, this will be the array returned from a previous call to
-  `get_array` for a similar slice, allowing one to re-use `arr` (e.g., when
-  fetching the same slice repeatedly at different times).
++ **`arr` [ `numpy.ndarray` ]** — Optional pre-allocated NumPy array which is
+  overwritten with the field/material data instead of allocating a new array,
+  e.g. to re-use one buffer when fetching the same slice repeatedly at different
+  times. It must match the slice exactly, otherwise a `ValueError` is raised:
+    - **shape:** obtain it beforehand, without fetching any data, from
+      [`get_array_slice_dimensions`](#Simulation.get_array_slice_dimensions)
+      with the same region (leave its `component` argument at the default; see
+      its documentation for an example);
+    - **dtype:** `numpy.complex64`/`numpy.complex128` for a complex slice and
+      `numpy.float32`/`numpy.float64` otherwise, according to the
+      [floating-point precision of the fields and materials](Build_From_Source.md#floating-point-precision-of-the-fields-and-materials-arrays)
+      (`meep.is_single_precision()`). Pass `cmplx` explicitly when using `arr`,
+      since its default depends on whether the fields are complex;
+    - **layout:** C-contiguous and writeable.
 
 + **`frequency` [ `number` ]** — The frequency at which the average eigenvalue of the
   $\varepsilon$ and $\mu$ tensors are evaluated. Defaults to 0 which is the
@@ -4101,7 +4194,102 @@ approaches is "wrong", they are just slightly different methods of fetching the
 boundaries. The key point is that if you pass the same value for the `size`
 parameter, or use the default, the slicing routines always give you the same-size
 array for all components. You should *not* try to predict the exact size of these
-arrays; rather, you should simply rely on Meep's output.
+arrays yourself; rather, rely on Meep: use the shape of the returned array, or call
+[`get_array_slice_dimensions`](#Simulation.get_array_slice_dimensions) with the
+same region to obtain it in advance.
+
+This routine is *collective*: it performs an MPI all-reduce internally and must
+therefore be called by every process. Calling it from only one process (e.g.,
+inside an `if meep.am_master():` block) will deadlock.
+
+</div>
+
+</div>
+
+
+---
+
+<a id="Simulation.get_array_slice_dimensions"></a>
+
+<div class="class_members" markdown="1">
+
+```python
+def get_array_slice_dimensions(component=mp.Centered,
+                               vol=None,
+                               center=None,
+                               size=None):
+```
+
+<div class="method_docstring" markdown="1">
+
+Returns the shape of the array that [`get_array`](#array-slices) would return
+for the given region, without fetching any field data. Its main use is sizing a
+pre-allocated buffer to pass as the `arr` argument of `get_array`, so that a slice
+fetched repeatedly (e.g. at every timestep) re-uses one array from the first call:
+
+```python
+dims, _, _ = sim.get_array_slice_dimensions(vol=box)
+arr = np.empty(dims, dtype=np.float32 if mp.is_single_precision() else np.float64)
+
+def grab(sim):
+    sim.get_array(mp.Ez, vol=box, cmplx=False, arr=arr)  # filled in place
+
+sim.run(mp.at_every(1, grab), until=100)
+```
+
+The shape is the same for every component and does not depend on `get_array`'s
+`snap` argument. (`arr` must also have the right dtype; see `get_array`.)
+
++ **`vol` [ `Volume` ]**, **`center`, `size` [ `Vector3` ]** — The region,
+  specified either as a `Volume` or as a `center`/`size` pair, exactly as passed
+  to `get_array`. If none are given, the entire cell is used.
+
++ **`component` [ `component` constant ]** — The grid on which the data lives.
+  Defaults to `mp.Centered`, the centered grid at the middle of each Yee cell,
+  which is where `get_array` places all of its data. **Leave this at its default
+  unless you actually have data on the Yee grid** (see below); in particular, do
+  *not* pass the component you are about to fetch with `get_array`, which can
+  give the wrong shape.
+
+**Yee-grid data.** These come only from `get_dft_array` applied to a monitor
+created by one of:
+
+- `add_dft_fields(..., yee_grid=True)`
+- `add_mode_monitor(..., yee_grid=True)`
+- `add_near2far` (always)
+- `add_force` with the force `direction` normal to the region (including the
+  default `mp.AUTOMATIC`); a tangential force uses the centered grid.
+
+For those, pass the field component (e.g. `mp.Ez`) that you will fetch: each
+component lives on its own Yee sublattice, so the shapes can differ by one between
+components. All other DFT monitors (`add_dft_fields` and `add_mode_monitor` without
+`yee_grid=True`, `add_flux`, `add_energy`, and tangential `add_force`) are on the
+centered grid like `get_array`.
+
+```python
+mon = sim.add_near2far(fcen, 0, 1, mp.Near2FarRegion(volume=line))
+...
+dims, _, _ = sim.get_array_slice_dimensions(mp.Ez, vol=line)
+assert dims == sim.get_dft_array(mon, mp.Ez, 0).shape
+```
+
+Returns a `SliceDimensions` named tuple `(dim_sizes, min_corner, max_corner)`:
+
++ `dim_sizes` is a tuple equal to the `shape` of the corresponding array. Empty
+  (zero-thickness) dimensions of the region are collapsed away, so the tuple has
+  one entry per non-singleton dimension; it is `()` for a single point.
++ `min_corner` and `max_corner` are `Vector3`s holding the extreme grid points on
+  the chosen grid. In a collapsed direction they are the two grid points the data
+  were interpolated from, which bracket the plane rather than lie on it. (For the
+  coordinates of every grid point of a centered-grid slice, and integration
+  weights, use `get_array_metadata`, which does not apply to Yee-grid data.)
+
+DFT monitors created with the internal `persist=True` option of `add_dft_fields`
+(used by the adjoint solver) are padded by one grid cell on every side, so their
+arrays are larger than `dim_sizes`.
+
+This routine is *collective*: like `get_array`, it must be called by every
+process.
 
 </div>
 
@@ -4115,7 +4303,7 @@ arrays; rather, you should simply rely on Meep's output.
 <div class="class_members" markdown="1">
 
 ```python
-def get_dft_array(dft_obj=None, component=None, num_freq=None):
+def get_dft_array(dft_obj, component, num_freq):
 ```
 
 <div class="method_docstring" markdown="1">
@@ -4123,8 +4311,9 @@ def get_dft_array(dft_obj=None, component=None, num_freq=None):
 Returns the Fourier-transformed fields as a NumPy array. The type is either `numpy.complex64`
 or `numpy.complex128` depending on the [floating-point precision of the fields](Build_From_Source.md#floating-point-precision-of-the-fields-and-materials-arrays). The DFT fields are centered on the Yee-grid voxels using bilinear interpolation of the nearest Yee-grid points.
 
-+ **`dft_obj` [ `DftObj` class ]** — A `dft_flux`, `dft_force`, `dft_fields`, or `dft_near2far` object
-  obtained from calling the appropriate `add` function (e.g., `mp.add_flux`).
++ **`dft_obj` [ `DftObj` class ]** — A `dft_flux`, `dft_force`, `dft_energy`, `dft_fields`,
+  or `dft_near2far` object obtained from calling the appropriate `add` function
+  (e.g., `mp.add_flux`).
 
 + **`component` [ `component` constant ]**— The field component (e.g., `meep.Ez`).
 
@@ -4132,12 +4321,19 @@ or `numpy.complex128` depending on the [floating-point precision of the fields](
   where `nfreq` is the number of frequencies stored in `dft_obj` as set by the
   `nfreq` parameter to `add_dft_fields`, `add_flux`, etc.
 
-</div>
+If `component` vanishes everywhere by symmetry, the return value is a
+zero-dimensional array containing zero.
+
+This routine is *collective*: it performs an MPI all-reduce internally and
+must therefore be called by every process. Calling it from only one process
+(e.g., inside an `if meep.am_master():` block) will deadlock.
 
 </div>
 
+</div>
 
-Note that although the various field components are stored at different places in the [Yee lattice](Yee_Lattice.md), internally the DFT fields are all linearly interpolated to the same grid: to the points at the *centers* of the Yee cells, i.e. $(i+0.5,j+0.5,k+0.5)\cdotΔ$ in 3d. Additionally, `get_array` interpolates all fields to the center of the Yee cell. In summary, the output of `get_array` and `get_dft_array` is always centered on the Yee cell.
+
+Note that although the various field components are stored at different places in the [Yee lattice](Yee_Lattice.md), `get_array` linearly interpolates them all to the same grid: to the points at the *centers* of the Yee cells, i.e. $(i+0.5,j+0.5,k+0.5)\cdot\Delta$ in 3d. The DFT fields returned by `get_dft_array` are interpolated to the same centered grid, except for monitors that store each component at its own Yee-lattice positions: `add_dft_fields(..., yee_grid=True)`, `add_mode_monitor(..., yee_grid=True)`, `add_near2far`, and `add_force` with the force direction normal to the region. For those, the array shape can differ by one between components; [`get_array_slice_dimensions`](#Simulation.get_array_slice_dimensions) gives the shape on either grid.
 
 #### Array Metadata
 
@@ -4152,6 +4348,7 @@ Note that although the various field components are stored at different places i
 def get_array_metadata(vol=None,
                        center=None,
                        size=None,
+                       *,
                        dft_cell=None,
                        return_pw=False):
 ```
@@ -4188,9 +4385,24 @@ For empty dimensions of the grid slice `get_array_metadata` will collapse
 the *two* elements corresponding to the nearest Yee grid points into a *single*
 element using linear interpolation.
 
-If `return_pw=True`, the return value is a 2-tuple `(p,w)` where `p` (points) is a
-list of `mp.Vector3`s with the same dimensions as `w` (weights). Otherwise, by
-default the return value is a 4-tuple `(x,y,z,w)`.
+The return value is an `ArrayMetadata` named tuple, so it can be unpacked as
+`x, y, z, w = sim.get_array_metadata(...)` or accessed by name as `meta.w`.
+It also carries a `points` property holding the grid points as an array of
+`mp.Vector3`s shaped like `w`:
+
+```python
+meta = sim.get_array_metadata(vol=box)
+integral = np.sum(meta.w * f(meta.points))
+```
+
+The `return_pw` argument is deprecated; when `True` the return value is instead
+a 2-tuple `(p, w)`, equivalent to `(meta.points, meta.w)`.
+
+Note that `w` always corresponds to the collapsed (`snap=False`) grid slice, so it
+matches the array returned by `get_array(..., snap=False)` but not necessarily the
+one returned by `get_array(..., snap=True)`.
+
+This routine is *collective* and must be called by every process.
 
 </div>
 
@@ -4245,7 +4457,7 @@ plt.show()
   dft_cell       = sim.add_flux(freq, 0, 1, monitor)
   sim.run(...)    # timestep until DFTs converged
   (Ey,Ez,Hy,Hz)  = [sim.get_dft_array(dft_cell,c,0) for c in [mp.Ey, mp.Ez, mp.Hy, mp.Hz]]
-  (x,y,z,w)      = sim.get_array_metadata(dft=dft_cell)
+  (x,y,z,w)      = sim.get_array_metadata(dft_cell=dft_cell)
   flux_density   = np.real( np.conj(Ey)*Hz - np.conj(Ez)*Hy )    # array
   flux           = np.sum(w*flux_density)                        # scalar
 ```
@@ -4269,6 +4481,8 @@ Return an array of complex values of the [source](#source) amplitude for
 `component` over the given `vol` or `center`/`size`. The array has the same
 dimensions as that returned by [`get_array`](#array-slices).
 Not supported for [cylindrical coordinates](Python_Tutorials/Cylindrical_Coordinates.md).
+
+This routine is *collective* and must be called by every process.
 
 </div>
 
@@ -6880,12 +7094,16 @@ Construct an `EigenModeSource`.
 <div class="class_members" markdown="1">
 
 ```python
-def eig_power(freq):
+def eig_power(freq, dt=None):
 ```
 
 <div class="method_docstring" markdown="1">
 
 Returns the total power of the fields from the eigenmode source at frequency `freq`.
+If the timestep `dt` (= `sim.fields.dt` = `Courant/resolution`) is specified, the
+Fourier transform of the discrete-time current is used, which is the power actually
+delivered at a finite resolution; see [`GaussianSource`](#gaussiansource). Otherwise,
+the continuous-time current is used.
 
 </div>
 
@@ -7115,18 +7333,28 @@ Construct a `GaussianSource`.
   [planewaves extending into PML](Perfectly_Matched_Layer.md#planewave-sources-extending-into-pml).
   Default is `False`.
 
-+ **`fourier_transform(f)`** — Returns the Fourier transform of the current
-  evaluated at frequency $f$ ($\omega=2\pi f$) given by:
-  $$
-  \widetilde G(\omega) \equiv \frac{1}{\sqrt{2\pi}}
-  \int e^{i\omega t}G(t)\,dt \equiv
-  \frac{1}{\Delta f}
-  e^{i\omega t_0 -\frac{(\omega-\omega_0)^2}{2\Delta f^2}}
-  $$
-  where $G(t)$ is the current (not the dipole moment). In this formula, $\Delta f$
-  is the `fwidth` of the source, $\omega_0$ is $2\pi$ times its `frequency,` and
-  $t_0$ is the peak time discussed above. Note that this does not include any
-  `amplitude` or `amp_func` factor that you specified for the source.
++ **`fourier_transform(f, dt=None)`** — Returns the Fourier transform of the
+  current evaluated at frequency $f$ ($\omega=2\pi f$). If `dt` is not specified,
+  the transform of the idealized *continuous-time* current is returned:
+  $\widetilde G(\omega) \equiv \frac{1}{\sqrt{2\pi}} \int e^{i\omega t}G(t)\,dt \equiv \frac{\omega}{\omega_0} \frac{1}{\Delta f} e^{i\omega t_0 -\frac{(\omega-\omega_0)^2}{2\Delta f^2}}$
+  where $G(t) = p'(t)$ is the current (the time derivative of a Gaussian dipole moment $p(t)$).
+  In this formula, $\Delta f$ is the `fwidth` of the source, $\omega_0$ is $2\pi$ times
+  its `frequency`, and $t_0$ is the peak time discussed above. The $\omega/\omega_0$
+  factor is the exact time derivative of the Gaussian dipole moment.
+
+      The current actually injected by the simulation is not $G(t)$ but rather its
+      *discrete-time* counterpart: a finite difference of the Gaussian dipole moment
+      $p(t)$ over one timestep $\Delta t$ (`sim.fields.dt`, which equals
+      `Courant/resolution`). Passing `dt` returns the Fourier transform of that
+      finite-difference current, referenced to the field times at which the DFT field monitors
+      accumulate their sums: $\widetilde G_{\Delta t}(\omega) = \mathrm{sinc}\left(\frac{\omega \Delta t}{2}\right)\widetilde G(\omega)$
+      with $\mathrm{sinc}(x) = \sin(x)/x$. The sinc factor is the error
+      of the discrete-time derivative. For an `is_integrated=True` source, $p(t)$ is
+      added to the fields directly rather than differenced, and the sinc factor is
+      therefore omitted.
+
+      Note that this does not include any `amplitude` or `amp_func` factor that you
+      specified for the source.
 
 </div>
 
@@ -7781,19 +8009,18 @@ the C/C++ libraries used by Meep.
 
 The verbosity levels are:
 
-* 0: minimal output
-* 1: a little
-* 2: a lot
-* 3: debugging
+* 0: minimal output (`VerbosityLevel.SILENT`)
+* 1: a little (`VerbosityLevel.NORMAL`)
+* 2: a lot (`VerbosityLevel.VERBOSE`)
+* 3: debugging (`VerbosityLevel.DEBUG`)
 
 An instance of `Verbosity` is created when meep is imported, and is
 accessible as `meep.verbosity`. The `meep.mpb` package also has a verbosity
 flag in its C library, and it can also be managed via the `Verbosity` class
 after `meep.mpb` is imported.
 
-Note that this class is a Singleton, meaning that each call to create a new
-`Verbosity` actually gives you the same instance. The new C `verbosity`
-flag will be added to a list of verbosity flags managed by this class.
+Note that this class is a Singleton: every `Verbosity()` gives you the same
+instance, the one already available as `meep.verbosity`.
 
 The `Verbosity` instance can be used as a global verbosity controller, and
 assignments to any instance of `Verbosity` will set the global verbosity
@@ -7806,11 +8033,10 @@ meep.verbosity(2)
 
 will set all of the managed verbosity flags to level 2.
 
-Each managed verbosity flag can also be accessed individually if desired.
-Each time a new C/C++ library verbosity flag is added to this Python class a
-new property is added which can be used to access that individual flag.
-Currently the properties that are available are named simply `meep` and
-`mpb`. This means that you can set two different verbosity levels like this:
+Each managed verbosity flag can also be accessed individually if desired,
+using the name it was registered under. Currently the names that are
+available are simply `meep` and `mpb`. This means that you can set two
+different verbosity levels like this:
 
 ```python
 verbosity = meep.verbosity # not required, it's just to save some typing
@@ -7818,44 +8044,11 @@ verbosity.meep = 2
 verbosity.mpb = 1
 ```
 
-</div>
-
-
----
-
-<a id="Verbosity.__init__"></a>
-
-<div class="class_members" markdown="1">
-
-```python
-def __init__(cvar=None, name=None, initial_level=1):
-```
-
-<div class="method_docstring" markdown="1">
-
-See `add_verbosity_var()`
-
-</div>
-
-</div>
-
-
----
-
-<a id="Verbosity.add_verbosity_var"></a>
-
-<div class="class_members" markdown="1">
-
-```python
-def add_verbosity_var(cvar=None, name=None, initial_level=1):
-```
-
-<div class="method_docstring" markdown="1">
-
-Add a new verbosity flag to be managed. `cvar` should be some object
-that has a `verbosity` attribute, such as `meep.cvar` or `mpb.cvar`.
-
-</div>
+Note that while Meep is calling MPB internally the `mpb` flag is temporarily
+overridden to one level quieter than the `meep` flag (see the RAII class
+`meep::adjust_mpb_verbosity` in `src/adjust_verbosity.hpp`). That adjustment
+is undone as soon as the call returns, so it is not observable from Python;
+it only affects how chatty MPB is during Meep's own eigenmode calculations.
 
 </div>
 
@@ -7872,7 +8065,9 @@ def get():
 
 <div class="method_docstring" markdown="1">
 
-Returns the current global verbosity level.
+Returns the current global verbosity level. This reads the first flag
+that was registered — the `meep` flag in a normal Meep session — so it
+reflects the live value of the C variable rather than a cached copy.
 
 </div>
 
@@ -7893,6 +8088,32 @@ def set(level):
 
 Validates the range, and sets the global verbosity level. Returns the
 former value.
+
+</div>
+
+</div>
+
+
+---
+
+<a id="Verbosity.temporary"></a>
+
+<div class="class_members" markdown="1">
+
+```python
+def temporary(level):
+```
+
+<div class="method_docstring" markdown="1">
+
+A context manager that sets the global verbosity level for the duration
+of a `with` block and then restores every managed flag to the level it
+had before, including when the block exists via an exception.
+
+```python
+with meep.verbosity.temporary(0):
+    sim.run(until=200)  # this part is quiet
+```
 
 </div>
 

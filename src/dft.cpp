@@ -21,6 +21,7 @@
 #include <string.h>
 #include <algorithm>
 #include <assert.h>
+#include <limits>
 #include <memory>
 #include "meep.hpp"
 #include "meep_internals.hpp"
@@ -104,7 +105,7 @@ bool append_dft_norm_term(fields &owner, DftReductionRequest &request, const dft
       if (base < 0) throw std::out_of_range("persistent DFT reduction has a negative base");
       term.region.base = size_t(base);
       for (int axis = 0; axis < 3; ++axis) {
-        const direction d = subgv.yucky_direction(axis);
+        const direction d = subgv.nested_loop_direction(axis);
         const int delta = chunk->ie_old.in_direction(d) - chunk->is_old.in_direction(d);
         const ptrdiff_t stride = subgv.stride(d);
         if (delta < 0 || (delta & 1) || stride < 0)
@@ -194,13 +195,8 @@ dft_chunk::dft_chunk(fields_chunk *fc_, ivec is_, ivec ie_, vec s0_, vec s1_, ve
   if (persist) {
     is_old = is_;
     ie_old = ie_;
-    /* Clamp to this component's own grid, not to the centered grid. Component c
-       runs from little_corner()+iyee_shift(c) to big_corner()+iyee_shift(c) (cf.
-       LOOP_OVER_VOL), so clamping to the bare corners truncates the topmost node
-       of a yee-shifted direction -- precisely the ghost node that the adjoint
-       restriction stencil reaches for, and which step_boundaries() already keeps
-       current. It also left `is` off the component lattice, which desynchronized
-       the LOOP_OVER_IVECS counter from grid_volume::index(). */
+    /* Clamp to this component's persist-padded grid, which is one cell bigger than the
+       usual "owned" grid given by big_owned_corner(). */
     const ivec shift_c = fc->gv.iyee_shift(c);
     is = max(is - one_ivec(fc->gv.dim) * 2, fc->gv.little_corner() + shift_c);
     ie = min(ie + one_ivec(fc->gv.dim) * 2, fc->gv.big_corner() + shift_c);
@@ -556,17 +552,8 @@ static double dft_norm2_from_host(const dft_chunk &chunk, grid_volume fgv) {
   if (chunk.persist) {
     grid_volume subgv = fgv.subvolume(chunk.is, chunk.ie, chunk.c);
     LOOP_OVER_IVECS(subgv, chunk.is_old, chunk.ie_old, idx) {
-      /* index by position: the loop counter is not a valid dft[] index here,
-         because the persist pad can leave `is` off this component's yee lattice
-         and only grid_volume::index() accounts for the yee shift. Getting this
-         wrong makes dft_norm() -- and hence stop_when_dft_decayed() -- depend on
-         the chunk division, which is exactly what the comment above promises it
-         does not. */
-      IVEC_LOOP_ILOC(subgv, ip);
-      ptrdiff_t didx = subgv.index(chunk.c, ip);
-      if (didx < 0 || (size_t)didx >= chunk.N) continue;
       for (size_t i = 0; i < Nomega; ++i)
-        sum += sqr(chunk.dft[Nomega * didx + i]);
+        sum += sqr(chunk.dft[Nomega * idx + i]);
     }
   }
   /* note we place the if outside of the
@@ -1293,14 +1280,16 @@ complex<double> dft_chunk::process_dft_component(int rank, direction *ds, ivec m
   /*****************************************************************/
   size_t start[3] = {0, 0, 0};
   size_t file_count[3] = {1, 1, 1}, array_count[3] = {1, 1, 1};
-  int file_offset[3] = {0, 0, 0};
-  int file_stride[3] = {1, 1, 1};
+  // signed and pointer-width: file_stride is negated for reflected symmetry
+  // images, and the index space is size_t.
+  ptrdiff_t file_offset[3] = {0, 0, 0};
+  ptrdiff_t file_stride[3] = {1, 1, 1};
   ivec isS = S.transform(is, sn) + shift;
   ivec ieS = S.transform(ie, sn) + shift;
 
   ivec permute(zero_ivec(fc->gv.dim));
   for (int i = 0; i < 3; ++i)
-    permute.set_direction(fc->gv.yucky_direction(i), i);
+    permute.set_direction(fc->gv.nested_loop_direction(i), i);
   permute = S.transform_unshifted(permute, sn);
   LOOP_OVER_DIRECTIONS(permute.dim, d) { permute.set_direction(d, abs(permute.in_direction(d))); }
 
@@ -1342,7 +1331,7 @@ complex<double> dft_chunk::process_dft_component(int rank, direction *ds, ivec m
   /* loop over all grid points in our piece of the volume        */
   /***************************************************************/
   vec rshift(shift * (0.5 * fc->gv.inva));
-  int chunk_idx = 0;
+  size_t chunk_idx = 0;
   complex<double> integral = 0.0;
   component c_conjugate = (component)(ic_conjugate >= 0 ? ic_conjugate : -ic_conjugate);
   LOOP_OVER_IVECS(fc->gv, is, ie, idx) {
@@ -1365,9 +1354,10 @@ complex<double> dft_chunk::process_dft_component(int rank, direction *ds, ivec m
     if (mode2_data) mode2val = eigenmode_amplitude(mode2_data, loc, S.transform(c, sn));
 
     if (file) {
-      int idx2 = ((((file_offset[0] + file_offset[1] + file_offset[2]) + loop_i1 * file_stride[0]) +
-                   loop_i2 * file_stride[1]) +
-                  loop_i3 * file_stride[2]);
+      ptrdiff_t idx2 =
+          ((((file_offset[0] + file_offset[1] + file_offset[2]) + loop_i1 * file_stride[0]) +
+            loop_i2 * file_stride[1]) +
+           loop_i3 * file_stride[2]);
 
       dft_val *= interp_w;
 
@@ -1384,8 +1374,9 @@ complex<double> dft_chunk::process_dft_component(int rank, direction *ds, ivec m
       // (for a 2D array) n2 + n1*N2
       // (for a 3D array) n3 + n2*N3 + n1*N2*N3
       // where NI = number of points in Ith direction.
-      int idx2 = 0;
-      for (int i = rank - 1, stride = 1; i >= 0; stride *= array_count[i--])
+      size_t idx2 = 0;
+      size_t stride = 1;
+      for (int i = rank - 1; i >= 0; stride *= array_count[i--])
         idx2 += stride * (iloc.in_direction(ds[i]) / 2);
       field_array[idx2] = interp_w * dft_val;
     }
@@ -1510,20 +1501,10 @@ complex<double> fields::process_dft_component(dft_chunk **chunklists, int num_ch
   /***************************************************************/
   /***************************************************************/
   /***************************************************************/
-  int ic_conjugate = (int)c_conjugate;
-  if (component_index(c) == -1) {
-    ic_conjugate = -((int)c);
-    num_chunklists = 1;
-    const int local_component = chunklists[0] ? int(chunklists[0]->c) : -1;
-    const int normalized_component = max_to_all(local_component);
-    if (normalized_component < 0)
-      meep::abort("cannot normalize an encoded DFT component without any DFT chunks");
-    c = component(normalized_component);
-  }
+  if (component_index(c) == -1)
+    meep::abort("get_dft_array for %s is not supported", component_name(c));
 
-  /* Normalize encoded components first: overlap callers encode conjugation in
-     `c`, while the storage catalog contains the concrete chunk component.
-     DFT storage is point-major/frequency-minor, so one requested frequency is
+  /* DFT storage is point-major/frequency-minor, so one requested frequency is
      strided and the smallest contiguous transfer is the matching accumulator. */
   if (backend_host_refresh_required(*this)) {
     std::string local_error;
@@ -1534,6 +1515,7 @@ complex<double> fields::process_dft_component(dft_chunk **chunklists, int num_ch
     backend_reconcile_host_access(local_error, "fields::process_dft_component");
   }
 
+  int ic_conjugate = (int)c_conjugate;
   ivec min_corner, max_corner;
   int rank;
   direction ds[3];
@@ -1663,6 +1645,19 @@ complex<realnum> *fields::get_dft_array(dft_fields fdft, component c, int num_fr
   return collapse_array(array, rank, dims, dirs, fdft.where);
 }
 
+complex<realnum> *fields::get_dft_array(dft_energy energy, component c, int num_freq, int *rank,
+                                        size_t dims[3]) {
+  dft_chunk *chunklists[4];
+  chunklists[0] = energy.E;
+  chunklists[1] = energy.D;
+  chunklists[2] = energy.H;
+  chunklists[3] = energy.B;
+  complex<realnum> *array;
+  direction dirs[3];
+  process_dft_component(chunklists, 4, num_freq, c, 0, &array, rank, dims, dirs);
+  return collapse_array(array, rank, dims, dirs, energy.where);
+}
+
 /***************************************************************/
 /* wrapper around process_dft_component that writes HDF5       */
 /* datasets for all components at all frequencies stored in    */
@@ -1678,28 +1673,34 @@ void fields::output_dft_components(dft_chunk **chunklists, int num_chunklists, v
   // grid is two pixels thick in those directions, but we want the HDF5 output
   // to be just one pixel thick in those directions. solution: first get the
   // fields in array form (as get_dft_array), then collapse degenerate dimensions
-  // and export the collapsed array to HDF5. in this case the max_to_all() below
-  // is needed to make sure everybody agrees on how many frequencies there are,
-  // because some processes' field chunks may have no overlap with dft_volume,
-  // in which case those processes will think NumFreqs==0.
-  bool have_empty_dims = false;
-  LOOP_OVER_DIRECTIONS(dft_volume.dim, d)
-  if (dft_volume.in_direction(d) != 0.0) have_empty_dims = true;
+  // and export the collapsed array to HDF5.
+  //
+  // note that this gather-and-collapse path needs at least one *non*-empty
+  // dimension to produce an array (it bails out below when rank == 0), so the
+  // flag below asks whether such a dimension exists rather than whether an
+  // empty one does; a volume of zero thickness in every direction goes through
+  // the direct per-chunk write instead.
+  bool have_nonempty_dims = false;
+  LOOP_OVER_DIRECTIONS(dft_volume.dim, d) {
+    if (dft_volume.in_direction(d) != 0.0) have_nonempty_dims = true;
+  }
 
   h5file *file = 0;
-  if (have_empty_dims && am_master()) {
+  if (have_nonempty_dims && am_master()) {
     char filename[100];
     snprintf(filename, 100, "%s%s", HDF5FileName, strstr("%.h5", HDF5FileName) ? "" : ".h5");
     file = new h5file(filename, h5file::WRITE, false /*parallel*/);
   }
+  // synchronize NumFreqs, since some processes may not overlap with dft_volume
+  // but must still participate in collective operations below.
   am_now_working_on(MpiAllTime);
-  if (have_empty_dims) NumFreqs = max_to_all(NumFreqs); // subtle!
+  NumFreqs = max_to_all(NumFreqs);
   finished_working();
 
   bool first_component = true;
   for (int num_freq = 0; num_freq < NumFreqs; num_freq++)
     FOR_COMPONENTS(c) {
-      if (!have_empty_dims) {
+      if (!have_nonempty_dims) {
         process_dft_component(chunklists, num_chunklists, num_freq, c, HDF5FileName, 0, 0, 0, 0, 0,
                               0, Ex, &first_component);
       }

@@ -2,32 +2,31 @@
 # description of unit tests
 ##################################################
 TEST_DIR = tests
+EXAMPLE_DIR = examples
 
 # material_dispersion.py test must be excluded from test suite for MPI build
+MATERIAL_DISPERSION_TEST = $(TEST_DIR)/test_material_dispersion.py
+
 if WITH_MPI
   MDPYTEST=
 else
-  MDPYTEST=$(TEST_DIR)/test_material_dispersion.py
+  MDPYTEST=$(MATERIAL_DISPERSION_TEST)
 endif # WITH_MPI
 
+MPB_TESTS =                                    \
+    $(TEST_DIR)/test_binary_grating.py         \
+    $(TEST_DIR)/test_diffracted_planewave.py   \
+    $(TEST_DIR)/test_dispersive_eigenmode.py   \
+    $(TEST_DIR)/test_kdom.py                   \
+    $(TEST_DIR)/test_mode_coeffs.py            \
+    $(TEST_DIR)/test_mode_decomposition.py     \
+    $(TEST_DIR)/test_mpb.py                    \
+    $(TEST_DIR)/test_wvg_src.py
+
 if WITH_MPB
-  MPBPYTEST=$(TEST_DIR)/test_mpb.py
-  BINARY_GRATING_TEST = $(TEST_DIR)/test_binary_grating.py
-  DIFFRACTED_PLANEWAVE_TEST = $(TEST_DIR)/test_diffracted_planewave.py
-  DISPERSIVE_EIGENMODE_TEST = $(TEST_DIR)/test_dispersive_eigenmode.py
-  KDOM_TEST = $(TEST_DIR)/test_kdom.py
-  MODE_COEFFS_TEST = $(TEST_DIR)/test_mode_coeffs.py
-  MODE_DECOMPOSITION_TEST = $(TEST_DIR)/test_mode_decomposition.py
-  WVG_SRC_TEST = $(TEST_DIR)/test_wvg_src.py
+  MPBPYTEST= $(MPB_TESTS)
 else
   MPBPYTEST =
-  BINARY_GRATING_TEST =
-  DIFFRACTED_PLANEWAVE_TEST =
-  DISPERSIVE_EIGENMODE_TEST =
-  KDOM_TEST =
-  MODE_COEFFS_TEST =
-  MODE_DECOMPOSITION_TEST =
-  WVG_SRC_TEST =
 endif
 
 if HAVE_NVIDIA_BACKEND
@@ -54,7 +53,6 @@ TESTS =                                        \
     $(TEST_DIR)/test_array_metadata.py         \
     $(TEST_DIR)/test_bend_flux.py              \
     $(TEST_DIR)/test_binary_partition_utils.py \
-    $(BINARY_GRATING_TEST)                     \
     $(TEST_DIR)/test_boundaries_1D.py          \
     $(TEST_DIR)/test_cavity_arrayslice.py      \
     $(TEST_DIR)/test_cavity_farfield.py        \
@@ -65,8 +63,6 @@ TESTS =                                        \
     $(TEST_DIR)/test_cyl_ellipsoid.py          \
     $(TEST_DIR)/test_dft_energy.py             \
     $(TEST_DIR)/test_dft_fields.py             \
-    $(DIFFRACTED_PLANEWAVE_TEST)               \
-    $(DISPERSIVE_EIGENMODE_TEST)               \
     $(TEST_DIR)/test_divide_mpi_processes.py   \
     $(TEST_DIR)/test_dump_load.py              \
     $(TEST_DIR)/test_eigfreq.py                \
@@ -82,15 +78,13 @@ TESTS =                                        \
     $(TEST_DIR)/test_holey_wvg_bands.py        \
     $(TEST_DIR)/test_holey_wvg_cavity.py       \
     $(TEST_DIR)/test_integrated_source.py      \
-    $(KDOM_TEST)                               \
     $(TEST_DIR)/test_ldos.py                   \
     $(MDPYTEST)                                \
     $(TEST_DIR)/test_material_grid.py          \
+    $(TEST_DIR)/test_material_positive_definite.py \
     $(TEST_DIR)/test_materials_library.py      \
     $(TEST_DIR)/test_medium_evaluations.py     \
-    $(MPBPYTEST)                               \
-    $(MODE_COEFFS_TEST)                        \
-    $(MODE_DECOMPOSITION_TEST)                 \
+    $(TEST_DIR)/test_mesh.py                   \
     $(TEST_DIR)/test_multilevel_atom.py        \
     $(TEST_DIR)/test_n2f_periodic.py           \
     $(NVIDIA_PYTEST)                           \
@@ -105,6 +99,7 @@ TESTS =                                        \
     $(TEST_DIR)/test_ring.py                   \
     $(TEST_DIR)/test_ring_cyl.py               \
     $(TEST_DIR)/test_simulation.py             \
+    $(TEST_DIR)/test_solve_cw.py               \
     $(TEST_DIR)/test_special_kz.py             \
     $(TEST_DIR)/test_source.py                 \
     $(TEST_DIR)/test_stop_when_flux_decayed.py \
@@ -113,7 +108,136 @@ TESTS =                                        \
     $(TEST_DIR)/test_user_defined_material.py  \
     $(TEST_DIR)/test_verbosity_mgr.py          \
     $(TEST_DIR)/test_visualization.py          \
-    $(WVG_SRC_TEST)
+    $(MPBPYTEST)
+
+# data files read by the tests
+TEST_DATA_FILES =                                           \
+    $(TEST_DIR)/data/amp_func_file.h5                       \
+    $(TEST_DIR)/data/bragg-h.k01.b08.y.tm.h5                \
+    $(TEST_DIR)/data/cavity-farfield-4-freqs.h5             \
+    $(TEST_DIR)/data/cavity-farfield.h5                     \
+    $(TEST_DIR)/data/cavity_arrayslice_1d.npy               \
+    $(TEST_DIR)/data/cavity_arrayslice_2d.npy               \
+    $(TEST_DIR)/data/converted-diamond-dpwr.k06.b05.h5      \
+    $(TEST_DIR)/data/converted-tri-rods-e.k11.b08.tm.h5     \
+    $(TEST_DIR)/data/convex_prism_vertices.npz              \
+    $(TEST_DIR)/data/diamond-dpwr.k06.b05.h5                \
+    $(TEST_DIR)/data/eps_input_file_test.h5                 \
+    $(TEST_DIR)/data/hole-slab-h.k01.b09.z.zeven.h5         \
+    $(TEST_DIR)/data/line-defect-e.k04.b12.z.tm.h5          \
+    $(TEST_DIR)/data/mpa_unfilter_design.npy                \
+    $(TEST_DIR)/data/mpa_unfilter_design_target.npy         \
+    $(TEST_DIR)/data/nonconvex_prism_vertices1.npz          \
+    $(TEST_DIR)/data/nonconvex_prism_vertices2.npz          \
+    $(TEST_DIR)/data/nonconvex_prism_vertices3.npz          \
+    $(TEST_DIR)/data/strip-flux.v.k01.b04.x.h5              \
+    $(TEST_DIR)/data/tri-rods-e.k11.b08.z.tm-r-m3-n32.h5    \
+    $(TEST_DIR)/data/tri-rods-e.k11.b08.z.tm.h5             \
+    $(TEST_DIR)/data/tri-rods-epsilon-r-m3-n32.h5           \
+    $(TEST_DIR)/data/tutorial-b.k16.b08.te.h5               \
+    $(TEST_DIR)/data/tutorial-C.k16.b08.te.h5               \
+    $(TEST_DIR)/data/tutorial-d.k01.b02.te.h5               \
+    $(TEST_DIR)/data/tutorial-d.k16.b02.te.h5               \
+    $(TEST_DIR)/data/tutorial-d.k16.b08.te.h5               \
+    $(TEST_DIR)/data/tutorial-e.k16.b08.te.h5               \
+    $(TEST_DIR)/data/tutorial-e.k16.b08.z.tm.h5             \
+    $(TEST_DIR)/data/tutorial-epsilon.h5                    \
+    $(TEST_DIR)/data/tutorial-flux.v.k11.b08.te.h5          \
+    $(TEST_DIR)/data/tutorial-h.k16.b08.te.h5               \
+    $(TEST_DIR)/data/tutorial-mu.h5                         \
+    $(TEST_DIR)/data/tutorial-te-eigenvectors-3-3.h5        \
+    $(TEST_DIR)/data/tutorial-te-eigenvectors-8-1.h5        \
+    $(TEST_DIR)/data/tutorial-te-eigenvectors.h5            \
+    $(TEST_DIR)/data/tutorial-tot.rpwr.k16.b08.te.h5
+
+# only the *.py examples are distributed: the notebooks (*.ipynb) and
+# media/ are omitted to keep the tarball small
+EXAMPLES =                                                            \
+    $(EXAMPLE_DIR)/3rd-harm-1d.py                                     \
+    $(EXAMPLE_DIR)/absorbed_power_density.py                          \
+    $(EXAMPLE_DIR)/absorber-1d.py                                     \
+    $(EXAMPLE_DIR)/adjoint_optimization/binary_grating_levelset.py    \
+    $(EXAMPLE_DIR)/adjoint_optimization/mode_converter.py             \
+    $(EXAMPLE_DIR)/adjoint_optimization/multilayer_opt.py             \
+    $(EXAMPLE_DIR)/antenna-radiation.py                               \
+    $(EXAMPLE_DIR)/antenna_pec_ground_plane.py                        \
+    $(EXAMPLE_DIR)/antenna_pec_ground_plane_1D.py                     \
+    $(EXAMPLE_DIR)/bend-flux.py                                       \
+    $(EXAMPLE_DIR)/bent-waveguide.py                                  \
+    $(EXAMPLE_DIR)/binary_grating.py                                  \
+    $(EXAMPLE_DIR)/binary_grating_n2f.py                              \
+    $(EXAMPLE_DIR)/binary_grating_oblique.py                          \
+    $(EXAMPLE_DIR)/binary_grating_phasemap.py                         \
+    $(EXAMPLE_DIR)/cavity-farfield.py                                 \
+    $(EXAMPLE_DIR)/cavity_arrayslice.py                               \
+    $(EXAMPLE_DIR)/cherenkov-radiation.py                             \
+    $(EXAMPLE_DIR)/chirped_pulse.py                                   \
+    $(EXAMPLE_DIR)/coupler.py                                         \
+    $(EXAMPLE_DIR)/cyl-ellipsoid.py                                   \
+    $(EXAMPLE_DIR)/cylinder_cross_section.py                          \
+    $(EXAMPLE_DIR)/differential_cross_section.py                      \
+    $(EXAMPLE_DIR)/diffracted_planewave.py                            \
+    $(EXAMPLE_DIR)/dipole_in_vacuum_1D.py                             \
+    $(EXAMPLE_DIR)/dipole_in_vacuum_cyl_off_axis.py                   \
+    $(EXAMPLE_DIR)/dipole_in_vacuum_cyl_on_axis.py                    \
+    $(EXAMPLE_DIR)/disc_extraction_efficiency.py                      \
+    $(EXAMPLE_DIR)/disc_radiation_pattern.py                          \
+    $(EXAMPLE_DIR)/edge_emitter_2D.py                                 \
+    $(EXAMPLE_DIR)/edge_emitter_3D.py                                 \
+    $(EXAMPLE_DIR)/eps_fit_lorentzian.py                              \
+    $(EXAMPLE_DIR)/extraction_eff_ldos.py                             \
+    $(EXAMPLE_DIR)/faraday-rotation.py                                \
+    $(EXAMPLE_DIR)/finite_grating.py                                  \
+    $(EXAMPLE_DIR)/gaussian-beam.py                                   \
+    $(EXAMPLE_DIR)/grating2d_triangular_lattice.py                    \
+    $(EXAMPLE_DIR)/holey-wvg-bands.py                                 \
+    $(EXAMPLE_DIR)/holey-wvg-cavity.py                                \
+    $(EXAMPLE_DIR)/material-dispersion.py                             \
+    $(EXAMPLE_DIR)/metal-cavity-ldos.py                               \
+    $(EXAMPLE_DIR)/metasurface_lens.py                                \
+    $(EXAMPLE_DIR)/mie_scattering.py                                  \
+    $(EXAMPLE_DIR)/mode-decomposition.py                              \
+    $(EXAMPLE_DIR)/mode_coeff_phase.py                                \
+    $(EXAMPLE_DIR)/mpb_bragg.py                                       \
+    $(EXAMPLE_DIR)/mpb_bragg_sine.py                                  \
+    $(EXAMPLE_DIR)/mpb_data_analysis.py                               \
+    $(EXAMPLE_DIR)/mpb_diamond.py                                     \
+    $(EXAMPLE_DIR)/mpb_hole_slab.py                                   \
+    $(EXAMPLE_DIR)/mpb_honey_rods.py                                  \
+    $(EXAMPLE_DIR)/mpb_line_defect.py                                 \
+    $(EXAMPLE_DIR)/mpb_sq_rods.py                                     \
+    $(EXAMPLE_DIR)/mpb_strip.py                                       \
+    $(EXAMPLE_DIR)/mpb_tri_holes.py                                   \
+    $(EXAMPLE_DIR)/mpb_tri_rods.py                                    \
+    $(EXAMPLE_DIR)/mpb_tutorial.py                                    \
+    $(EXAMPLE_DIR)/multilevel-atom.py                                 \
+    $(EXAMPLE_DIR)/oblique-planewave.py                               \
+    $(EXAMPLE_DIR)/oblique-source.py                                  \
+    $(EXAMPLE_DIR)/parallel-wvgs-force.py                             \
+    $(EXAMPLE_DIR)/parallel-wvgs-mpb.py                               \
+    $(EXAMPLE_DIR)/perturbation_theory.py                             \
+    $(EXAMPLE_DIR)/perturbation_theory_2d.py                          \
+    $(EXAMPLE_DIR)/phase_in_material.py                               \
+    $(EXAMPLE_DIR)/planar_cavity_ldos.py                              \
+    $(EXAMPLE_DIR)/plot_radiation_pattern_dipole.py                   \
+    $(EXAMPLE_DIR)/point_dipole_cyl.py                                \
+    $(EXAMPLE_DIR)/polarization_grating.py                            \
+    $(EXAMPLE_DIR)/pw-source.py                                       \
+    $(EXAMPLE_DIR)/refl-angular-kz2d.py                               \
+    $(EXAMPLE_DIR)/refl-angular.py                                    \
+    $(EXAMPLE_DIR)/refl-quartz.py                                     \
+    $(EXAMPLE_DIR)/ring-cyl.py                                        \
+    $(EXAMPLE_DIR)/ring-mode-overlap.py                               \
+    $(EXAMPLE_DIR)/ring.py                                            \
+    $(EXAMPLE_DIR)/ring_gds.py                                        \
+    $(EXAMPLE_DIR)/solve-cw.py                                        \
+    $(EXAMPLE_DIR)/stochastic_emitter.py                              \
+    $(EXAMPLE_DIR)/stochastic_emitter_line.py                         \
+    $(EXAMPLE_DIR)/stochastic_emitter_reciprocity.py                  \
+    $(EXAMPLE_DIR)/straight-waveguide.py                              \
+    $(EXAMPLE_DIR)/waveguide_crossing.py                              \
+    $(EXAMPLE_DIR)/wvg-src.py                                         \
+    $(EXAMPLE_DIR)/zone_plate.py
 
 if WITH_COVERAGE
   PY_LOG_COMPILER = coverage run -p --source=$(top_srcdir)/python/meep --omit=$(top_srcdir)/python/tests/*,$(top_srcdir)/python/examples/*,$(top_srcdir)/python/meep/materials.py
@@ -122,19 +246,27 @@ else
 endif
 
 TEST_EXTENSIONS = .py
-TESTS_ENVIRONMENT = export PYTHONPATH=$(abs_top_builddir)/python:$$PYTHONPATH;
+TESTS_ENVIRONMENT = export PYTHONPATH="`$(PYPATH_CONV) $(abs_top_builddir)/python`$(PYPATH_SEP)$$PYTHONPATH";
 
 ######################################################################
 # instructions for building the _meep binary library that implements
 # the low-level interface between python codes and the libmeep C++ library
 ######################################################################
 BUILT_SOURCES = meep-python.cxx __init__.py meep.py
-EXTRA_DIST = $(BUILT_SOURCES) meep.i meep-python.hpp typemap_utils.cpp materials.py examples tests
+# files are listed individually (rather than whole directories) so that
+# untracked files in tests/ and examples/ are not included in the tarball.
+# The MPI- and MPB-dependent tests are listed separately because $(TESTS)
+# depends on the configure options.  coupler.gds is read by examples/coupler.py.
+EXTRA_DIST = $(BUILT_SOURCES) meep.i mpb.i numpy.i vec.i meep-python.hpp typemap_utils.cpp materials.py \
+             $(TESTS) $(ADJOINT_TESTS) $(MATERIAL_DISPERSION_TEST) $(MPB_TESTS)     \
+             $(TEST_DIR)/utils.py $(TEST_DATA_FILES) $(EXAMPLES) $(EXAMPLE_DIR)/coupler.gds
 CLEANFILES = .coverage
 MAINTAINERCLEANFILES = $(BUILT_SOURCES)
 
+# $(top_builddir)/src is for the generated meep/meep-config.h in a VPATH build.
 AM_CPPFLAGS = -I$(top_srcdir)/src               \
-              -I$(top_srcdir)/libpympb		\
+              -I$(top_builddir)/src             \
+              -I$(top_srcdir)/libpympb          \
               -I$(top_builddir) # for config.h
 
 LIBMEEP = $(top_builddir)/src/libmeep.la
@@ -143,9 +275,22 @@ SWIG_WARN_FLAGS = -Wno-unused-function -Wno-unused-parameter -Wno-missing-field-
 
 _meep_la_SOURCES = meep-python.cxx
 _meep_la_LIBADD = $(LIBMEEP) $(PYTHON_LIBS)
-_meep_la_LDFLAGS = -module -version-info @SHARED_VERSION_INFO@
+_meep_la_LDFLAGS = -module $(PYMODULE_LDFLAGS) -avoid-version
 _meep_la_CPPFLAGS = $(PYTHON_INCLUDES) $(AM_CPPFLAGS) $(SWIG_WARN_FLAGS)
-_meep_la_CXXFLAGS = -O1
+# Python extension modules are always loaded as shared objects, so skip
+# building a static archive (which would compile the huge wrapper twice).
+_meep_la_LIBTOOLFLAGS = --tag=disable-static
+
+# The SWIG-generated wrappers are huge single translation units, so compile
+# them with lower optimization (and without var-tracking, see configure.ac).
+# Automake places per-target _CXXFLAGS *before* the user's $(CXXFLAGS),
+# so an -O2 from configure would otherwise override this; a GNU make
+# target-specific append puts these flags last so that they take effect.
+# (The targets are named via a variable so that Automake does not mistake
+# this for a user rule that replaces its own compile rule.)
+SWIG_OPT_CXXFLAGS = -O1 $(SWIG_CXXFLAGS)
+SWIG_OBJS = _meep_la-meep-python.lo
+$(SWIG_OBJS): CXXFLAGS += $(SWIG_OPT_CXXFLAGS)
 
 pkgpyexec_LTLIBRARIES = _meep.la
 
@@ -161,10 +306,11 @@ if WITH_MPB
   pympb_PYTHON = mpb.py solver.py mpb_data.py
   pympb_LTLIBRARIES = _mpb.la
   _mpb_la_SOURCES = mpb-python.cxx
-  _mpb_la_LIBADD = $(PYTHON_LIBS) $(top_builddir)/libpympb/libpympb.la
-  _mpb_la_LDFLAGS = -module -version-info @SHARED_VERSION_INFO@
+  _mpb_la_LIBADD = $(PYTHON_LIBS) $(top_builddir)/libpympb/libpympb.la $(LIBMEEP)
+  _mpb_la_LDFLAGS = -module $(PYMODULE_LDFLAGS) -avoid-version
   _mpb_la_CPPFLAGS = $(PYTHON_INCLUDES) $(AM_CPPFLAGS) $(SWIG_WARN_FLAGS)
-  _mpb_la_CXXFLAGS = -O1
+  _mpb_la_LIBTOOLFLAGS = --tag=disable-static
+  SWIG_OBJS += _mpb_la-mpb-python.lo
 
 install-data-hook:
 	mv $(DESTDIR)$(pkgpythondir)/mpb/mpb.py $(DESTDIR)$(pkgpythondir)/mpb/__init__.py
@@ -198,7 +344,8 @@ if MEEP_SWIG_PYTHON_THREADS
 SWIG_MEEP_FLAGS = -threads
 endif # MEEP_SWIG_PYTHON_THREADS
 
-meep-python.cxx: $(MEEP_SWIG_SRC) $(HPPFILES)
+# config.h is a prerequisite because meep.i reads it via %import (e.g. HAVE_MPB)
+meep-python.cxx: $(MEEP_SWIG_SRC) $(HPPFILES) $(top_builddir)/config.h
 	$(SWIG) -Wextra $(SWIG_MEEP_FLAGS) $(AM_CPPFLAGS) -outdir $(builddir) -c++ -nofastunpack -python -o $@ $(srcdir)/meep.i
 
 if WITH_MPB
@@ -236,6 +383,36 @@ MPB_PY_PATH = $(srcdir)/mpb.py
 endif # MAINTAINER_MODE
 
 ######################################################################
+# "make dist" checks that the SWIG-generated files in the tarball are
+# neither stale nor generated without MPB support.  Automake distributes
+# mpb-python.cxx and mpb.py even when WITH_MPB is false, in which case
+# whatever (possibly stale) copies are in the source tree get shipped.
+#
+# In a git checkout, the SWIG-generated files are untracked, so any copies
+# present without maintainer mode are leftovers from an earlier build.  In
+# an unpacked tarball (e.g. the "make dist" run by "make distcheck", which
+# configures without maintainer mode), they are the files that were checked
+# when that tarball was made.
+######################################################################
+dist-hook:
+if !MAINTAINER_MODE
+		@if test -e $(top_srcdir)/.git; then \
+		  @echo "make dist: configure with --enable-maintainer-mode so that the SWIG-generated files are regenerated" >&2; exit 1; \
+		fi
+endif
+if !WITH_MPB
+		@echo "make dist: configure did not find MPB, so the SWIG-generated files would lack MPB support" >&2; exit 1
+endif
+		@grep -q _wrap__get_eigenmode_Gk $(distdir)/meep-python.cxx || \
+		  { echo "make dist: meep-python.cxx was generated without HAVE_MPB" >&2; exit 1; }
+if MAINTAINER_MODE
+		@for f in meep-python.cxx meep.py mpb-python.cxx mpb.py; do \
+		  head -5 $(distdir)/$$f | grep -q "Version $(SWIG_VERSION)$$" || \
+		    { echo "make dist: $$f was not generated by SWIG $(SWIG_VERSION)" >&2; exit 1; }; \
+        done
+endif
+
+######################################################################
 # specification of python source files to be byte-compiled at installation
 ######################################################################
 HL_IFACE =                  \
@@ -264,15 +441,16 @@ adjoint_PYTHON  = $(srcdir)/adjoint/__init__.py              \
                   $(srcdir)/adjoint/wrapper.py               \
                   $(srcdir)/adjoint/utils.py
 
-PY_PKG_FILES = $(INIT_PY) $(HL_IFACE) .libs/_meep.so
+PY_PKG_FILES = $(INIT_PY) $(HL_IFACE)
 
-meep: _meep.la $(MPB_LA) __init__.py $(HL_IFACE)
+meep: _meep.la $(MPB_LA) __init__.py $(HL_IFACE) $(adjoint_PYTHON)
 	mkdir -p meep/adjoint
 	cp $(PY_PKG_FILES) meep
+	cp .libs/_meep$(PYMODULE_BUILT_EXT) meep/_meep$(PYMODULE_EXT)
 	cp $(adjoint_PYTHON) meep/adjoint
 if WITH_MPB
 	mkdir -p meep/mpb
-	cp .libs/_mpb.so meep/mpb
+	cp .libs/_mpb$(PYMODULE_BUILT_EXT) meep/mpb/_mpb$(PYMODULE_EXT)
 	cp $(MPB_PY_PATH) meep/mpb/__init__.py
 	cp $(srcdir)/solver.py $(srcdir)/mpb_data.py meep/mpb
 endif

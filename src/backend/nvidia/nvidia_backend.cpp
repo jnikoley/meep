@@ -3386,8 +3386,8 @@ nvidia::dft_launch compile_dft(const DftDescriptor &source, const fields &f,
   ptrdiff_t base = 0;
   size_t points = 1;
   for (int axis = 0; axis < 3; ++axis) {
-    const ptrdiff_t begin = source.is.yucky_val(axis);
-    const ptrdiff_t end = source.ie.yucky_val(axis);
+    const ptrdiff_t begin = source.is.nested_loop_val(axis);
+    const ptrdiff_t end = source.ie.nested_loop_val(axis);
     const ptrdiff_t extent = end - begin;
     if (extent < 0) {
       std::ostringstream message;
@@ -3398,10 +3398,10 @@ nvidia::dft_launch compile_dft(const DftDescriptor &source, const fields &f,
     }
     const size_t count = size_t(extent / 2) + 1;
     points = checked_product(points, count, "sizing NVIDIA DFT region");
-    const direction d = gv.yucky_direction(axis);
+    const direction d = gv.nested_loop_direction(axis);
     const ptrdiff_t stride = gv.stride(d);
     if (stride < 0) throw std::invalid_argument("DFT descriptor has a negative field stride");
-    const ptrdiff_t relative = begin - gv.little_corner().yucky_val(axis);
+    const ptrdiff_t relative = begin - gv.little_corner().nested_loop_val(axis);
     /* Match PLOOP_OVER_IVECS exactly: component Yee shifts can make this
        difference odd (including -1), and C++ integer division truncates it
        toward zero. */
@@ -3800,7 +3800,7 @@ nvidia::cylindrical_m_launch compile_cylindrical_m(const CylindricalMOverRUpdate
   result.raw_radial_start = source.raw_radial_start;
   result.radial_axis = 3;
   for (unsigned int axis = 0; axis < 3; ++axis)
-    if (fc.gv.yucky_direction(axis) == R) result.radial_axis = axis;
+    if (fc.gv.nested_loop_direction(axis) == R) result.radial_axis = axis;
   if (result.radial_axis >= 3)
     throw std::invalid_argument("cylindrical m/r region has no radial axis");
   const size_t radial_count = result.region.counts[result.radial_axis];
@@ -6056,10 +6056,10 @@ void validate_material_ir_against_live(const MaterialIR &ir, const fields &f, do
     if (chunk.component_bits != component_bits)
       throw std::invalid_argument("NVIDIA material IR chunk component mask is stale");
     for (int axis = 0; axis < 3; ++axis) {
-      const direction d = gv.yucky_direction(axis);
+      const direction d = gv.nested_loop_direction(axis);
       if (material_axis_direction(chunk.dimensions, axis) != int(d) ||
-          chunk.little_corner[axis] != gv.little_corner().yucky_val(axis) ||
-          chunk.big_corner[axis] != gv.big_corner().yucky_val(axis) ||
+          chunk.little_corner[axis] != gv.little_corner().nested_loop_val(axis) ||
+          chunk.big_corner[axis] != gv.big_corner().nested_loop_val(axis) ||
           chunk.strides[axis] != gv.stride(d))
         throw std::invalid_argument("NVIDIA material IR chunk layout metadata is stale");
       FOR_COMPONENTS(c) if (gv.has_field(c)) {
@@ -10277,10 +10277,10 @@ Executable *NvidiaBackend::compile(const StepPlan &plan, BackendState &raw_state
                                    source.pml_u.base == bfast.pml_u.base;
               for (int axis = 0; axis < 3; ++axis)
                 same_region = same_region &&
-                              source.region.begin.yucky_val(axis) ==
-                                  bfast.region.begin.yucky_val(axis) &&
-                              source.region.end.yucky_val(axis) ==
-                                  bfast.region.end.yucky_val(axis) &&
+                              source.region.begin.nested_loop_val(axis) ==
+                                  bfast.region.begin.nested_loop_val(axis) &&
+                              source.region.end.nested_loop_val(axis) ==
+                                  bfast.region.end.nested_loop_val(axis) &&
                               source.region.counts[axis] == bfast.region.counts[axis] &&
                               source.region.strides[axis] == bfast.region.strides[axis];
               for (int axis = 0; axis < 3; ++axis)

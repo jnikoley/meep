@@ -49,12 +49,12 @@ yMax = +0.15 * sy
 # 1D slice of Hz data
 size_1d = mp.Vector3(xMax - xMin)
 center_1d = mp.Vector3((xMin + xMax) / 2)
-slice1d = sim.get_array(mp.Volume(center_1d, size=size_1d), component=mp.Hz)
+slice1d = sim.get_array(vol=mp.Volume(center_1d, size=size_1d), component=mp.Hz)
 
 # 2D slice of Hz data
 size_2d = mp.Vector3(xMax - xMin, yMax - yMin)
 center_2d = mp.Vector3((xMin + xMax) / 2, (yMin + yMax) / 2)
-slice2d = sim.get_array(mp.Volume(center_2d, size=size_2d), component=mp.Hz)
+slice2d = sim.get_array(vol=mp.Volume(center_2d, size=size_2d), component=mp.Hz)
 
 # plot 1D slice
 plt.subplot(1, 2, 1)
@@ -65,7 +65,7 @@ plt.plot(x1d, slice1d)
 plt.subplot(1, 2, 2)
 dy = (yMax - yMin) / slice2d.shape[1]
 dx = (xMax - xMin) / slice2d.shape[0]
-(x2d, y2d) = np.mgrid[slice(xMin, xMax, dx), slice(yMin, yMax, dy)]
+x2d, y2d = np.mgrid[slice(xMin, xMax, dx), slice(yMin, yMax, dy)]
 plt.contourf(x2d, y2d, slice2d)
 plt.colorbar()
 plt.show()

@@ -13,7 +13,8 @@ import subprocess
 import sys
 import warnings
 from collections import OrderedDict, namedtuple
-from typing import Callable, List, NamedTuple, Optional, Tuple, Union
+from typing import List, NamedTuple, Optional, Tuple, Union
+from collections.abc import Callable
 from scipy.interpolate import pade
 
 try:
@@ -75,7 +76,47 @@ FluxData = namedtuple("FluxData", ["E", "H"])
 ForceData = namedtuple("ForceData", ["offdiag1", "offdiag2", "diag"])
 NearToFarData = namedtuple("NearToFarData", ["F"])
 
-Vector3Type = Union[Vector3, Tuple[float, ...]]
+Vector3Type = Union[Vector3, tuple[float, ...]]
+
+
+class ArrayMetadata(NamedTuple):
+    """Geometry of a grid slice, as returned by `Simulation.get_array_metadata`.
+
+    This is a `tuple` subclass, so it still unpacks as `x, y, z, w = ...`.
+    """
+
+    x: np.ndarray
+    y: np.ndarray
+    z: np.ndarray
+    w: np.ndarray
+
+    @property
+    def points(self) -> np.ndarray:
+        """The grid points as an object array of `Vector3`s, shaped like `w`.
+
+        Built on access rather than stored, since a slice of the full cell has
+        one `Vector3` per voxel.
+        """
+        points = np.empty(self.w.shape, dtype=object)
+        flat = points.reshape(-1)
+        for n, (px, py, pz) in enumerate(
+            (px, py, pz) for px in self.x for py in self.y for pz in self.z
+        ):
+            flat[n] = Vector3(px, py, pz)
+        return points
+
+
+class SliceDimensions(NamedTuple):
+    """Shape and extent of a grid slice, as returned by
+    `Simulation.get_array_slice_dimensions`.
+
+    This is a `tuple` subclass, so it still unpacks as
+    `dim_sizes, min_corner, max_corner = ...`.
+    """
+
+    dim_sizes: tuple[int, ...]
+    min_corner: Vector3
+    max_corner: Vector3
 
 
 def fix_dft_args(args, i):
@@ -109,6 +150,34 @@ def get_num_args(func):
         return func.__code__.co_argcount - 1  # remove 'self' from count
     else:
         return func.__code__.co_argcount
+
+
+def _check_component(component):
+    """Raise unless `component` is a `component` or `derived_component` constant.
+
+    The SWIG typemaps only test `value < 100` / `value >= 100` to pick an
+    overload, so an out-of-range integer (e.g. a direction constant) is
+    silently reinterpreted as a component instead of being rejected.
+    """
+    if isinstance(component, bool) or not isinstance(component, (int, np.integer)):
+        raise TypeError(
+            f"component must be a component constant (e.g. mp.Ez), got {component!r}"
+        )
+    if not (mp.Ex <= component <= mp.NO_COMPONENT) and not (
+        mp.Sx <= component <= mp.H_EnergyDensity
+    ):
+        raise ValueError(f"{component} is not a valid component constant")
+
+
+# Maps the SWIG-wrapped DFT monitor type onto the corresponding
+# `_get_dft_array<>` template instantiation from python/meep.i.
+_DFT_ARRAY_GETTERS = {
+    mp.dft_fields: mp.get_dft_fields_array,
+    mp.dft_flux: mp.get_dft_flux_array,
+    mp.dft_force: mp.get_dft_force_array,
+    mp.dft_near2far: mp.get_dft_near2far_array,
+    mp.dft_energy: mp.get_dft_energy_array,
+}
 
 
 def vec(*args):
@@ -176,7 +245,7 @@ class DiffractedPlanewave:
 
     def __init__(
         self,
-        g: List[int] = None,
+        g: list[int] = None,
         axis: Vector3Type = None,
         s: complex = None,
         p: complex = None,
@@ -426,7 +495,7 @@ class Volume:
         size: Vector3Type = Vector3(),
         dims: int = 2,
         is_cylindrical: bool = False,
-        vertices: Optional[List[Vector3Type]] = None,
+        vertices: list[Vector3Type] | None = None,
     ):
         """
         Construct a Volume.
@@ -536,7 +605,7 @@ class FluxRegion:
         size: Vector3Type = Vector3(),
         direction: int = mp.AUTOMATIC,
         weight: float = 1.0,
-        volume: Optional[Volume] = None,
+        volume: Volume | None = None,
     ):
         """
         Construct a `FluxRegion` object.
@@ -663,10 +732,14 @@ class DftObj:
         self.args = args
         self.swigobj = None
 
-    def swigobj_attr(self, attr):
+    def ensure_swigobj(self):
+        """Create the wrapped C++ object if it has not been created yet."""
         if self.swigobj is None:
             self.swigobj = self.func(*self.args)
-        return getattr(self.swigobj, attr)
+        return self.swigobj
+
+    def swigobj_attr(self, attr):
+        return getattr(self.ensure_swigobj(), attr)
 
     @property
     def save_hdf5(self):
@@ -926,13 +999,13 @@ class PadeDFT:
         vol: Volume = None,
         center: Vector3Type = None,
         size: Vector3Type = None,
-        m: Optional[int] = None,
-        n: Optional[int] = None,
+        m: int | None = None,
+        n: int | None = None,
         m_frac: float = 0.5,
-        n_frac: Optional[float] = None,
+        n_frac: float | None = None,
         sampling_interval: int = 1,
         start_time: int = 0,
-        stop_time: Optional[int] = None,
+        stop_time: int | None = None,
     ):
         """
         Construct a Padé DFT object.
@@ -1116,7 +1189,7 @@ class Harminv:
         pt: Vector3Type = None,
         fcen: float = None,
         df: float = None,
-        mxbands: Optional[int] = None,
+        mxbands: int | None = None,
     ):
         """
         Construct a Harminv object.
@@ -1236,21 +1309,21 @@ class Simulation:
         self,
         cell_size: Vector3Type = None,
         resolution: float = None,
-        geometry: Optional[List[GeometricObject]] = None,
-        sources: Optional[List[Source]] = None,
+        geometry: list[GeometricObject] | None = None,
+        sources: list[Source] | None = None,
         eps_averaging: bool = True,
         dimensions: int = 3,
-        boundary_layers: Optional[List[PML]] = None,
-        symmetries: Optional[List[Symmetry]] = None,
+        boundary_layers: list[PML] | None = None,
+        symmetries: list[Symmetry] | None = None,
         force_complex_fields: bool = False,
         default_material: Medium = mp.Medium(),
         m: float = 0,
-        bfast_scaled_k: Optional[Vector3Type] = None,
-        k_point: Union[Vector3Type, bool] = False,
+        bfast_scaled_k: Vector3Type | None = None,
+        k_point: Vector3Type | bool = False,
         kz_2d: str = "complex",
-        extra_materials: Optional[List[Medium]] = None,
-        material_function: Optional[Callable[[Vector3Type], Medium]] = None,
-        epsilon_func: Optional[Callable[[Vector3Type], float]] = None,
+        extra_materials: list[Medium] | None = None,
+        material_function: Callable[[Vector3Type], Medium] | None = None,
+        epsilon_func: Callable[[Vector3Type], float] | None = None,
         epsilon_input_file: str = "",
         progress_interval: float = 4,
         subpixel_tol: float = 1e-4,
@@ -1266,8 +1339,8 @@ class Simulation:
         num_chunks: int = 0,
         Courant: float = 0.5,
         accurate_fields_near_cylorigin: bool = False,
-        filename_prefix: Optional[str] = None,
-        output_volume: Optional[Volume] = None,
+        filename_prefix: str | None = None,
+        output_volume: Volume | None = None,
         output_single_precision: bool = False,
         geometry_center: Vector3Type = Vector3(),
         force_all_components: bool = False,
@@ -1389,7 +1462,8 @@ class Simulation:
           `kz_2d="real/imag"`, saves an additional factor of two by storing some field
           components as purely real and some as purely imaginary in a "real" field, but
           this option requires some care to use. See [2d Cell with Out-of-Plane
-          Wavevector](2d_Cell_Special_kz.md).
+          Wavevector](2d_Cell_Special_kz.md). Since it uses real fields, it cannot be
+          combined with `force_complex_fields=True`.
 
         + **`ensure_periodicity` [ `boolean` ]** — If `True` (the default) *and* if the
           boundary conditions are periodic (`k_point` is not `False`), then the geometric
@@ -1594,6 +1668,11 @@ class Simulation:
                 self.special_kz = True
                 self.force_complex_fields = True
             elif kz_2d == "real/imag":
+                if force_complex_fields:
+                    raise ValueError(
+                        'kz_2d="real/imag" uses real fields and cannot be combined '
+                        'with force_complex_fields=True: use kz_2d="complex" instead'
+                    )
                 self.special_kz = True
                 self.force_complex_fields = False
             elif kz_2d == "3d":
@@ -1641,6 +1720,25 @@ class Simulation:
             ).swigobj
         else:
             raise ValueError("Need either a Volume, or a size and center")
+
+    # The slicing routines all accept a region as either a `vol`, a
+    # `center`/`size` pair, or nothing at all (meaning the whole cell).
+    def _volume_or_total(
+        self, vol: Volume = None, center: Vector3Type = None, size: Vector3Type = None
+    ) -> Volume:
+        if vol is None and center is None and size is None:
+            return self.fields.total_volume()
+        if vol is not None and (center is not None or size is not None):
+            raise ValueError(
+                "Pass either a Volume as `vol` or a `center`/`size` pair, not both"
+            )
+        return self._volume_from_kwargs(vol, center, size)
+
+    def _require_not_cylindrical(self, what: str) -> None:
+        # The corresponding C++ routines call meep::abort() in cylindrical
+        # coordinates; raising here gives a recoverable Python exception.
+        if self.is_cylindrical or self.dimensions == mp.CYLINDRICAL:
+            raise ValueError(f"{what} does not support cylindrical coordinates")
 
     def _infer_dimensions(self, k: Vector3Type = None):
         if self.dimensions == 3:
@@ -1751,7 +1849,7 @@ class Simulation:
 
         return sym
 
-    def _get_dft_volumes(self) -> List[Volume]:
+    def _get_dft_volumes(self) -> list[Volume]:
         volumes = [
             self._volume_from_kwargs(
                 vol=r.where if hasattr(r, "where") else None,
@@ -1764,7 +1862,7 @@ class Simulation:
 
         return volumes
 
-    def _boundaries_to_vols_1d(self, boundaries) -> List[Volume]:
+    def _boundaries_to_vols_1d(self, boundaries) -> list[Volume]:
         v1 = []
 
         for bl in boundaries:
@@ -2360,7 +2458,7 @@ class Simulation:
             )
 
     def set_materials(
-        self, geometry: List[GeometricObject] = None, default_material: Medium = None
+        self, geometry: list[GeometricObject] = None, default_material: Medium = None
     ):
         """
         This can be called in a step function, and is useful for changing the geometry or
@@ -2450,6 +2548,17 @@ class Simulation:
     def load_structure(self, fname: str = None, single_parallel_file: bool = True):
         """
         Loads a structure from the file `fname`.
+
+        The structure must already be initialized: the raw material data in `fname` is
+        read into the existing grid rather than used to build a new one. This means the
+        `Simulation` doing the loading must be constructed with the same `cell_size`,
+        `resolution`, `dimensions`, and `geometry_center` as the one that called
+        `dump_structure`, and with a chunk decomposition that matches (same
+        `chunk_layout`, `boundary_layers`, `symmetries`, and number of MPI processes).
+        Note in particular that a cell which is not an integer number of pixels is
+        rounded to the nearest pixel when the grid is created, so it is the *rounded*
+        grid that has to agree. `fname` records the grid it was dumped with, and a
+        mismatch raises a `RuntimeError` rather than silently loading the wrong data.
         """
         if self.structure is None:
             raise ValueError(
@@ -2662,7 +2771,7 @@ class Simulation:
     def initialize_field(
         self,
         cmpnt: int = None,
-        amp_func: Callable[[Vector3Type], Union[float, complex]] = None,
+        amp_func: Callable[[Vector3Type], float | complex] = None,
     ):
         """
         Initialize the component `c` fields using the function `func` which has a single
@@ -2957,6 +3066,8 @@ class Simulation:
 
         if not isinstance(cond, list):
             cond = [cond]
+        else:
+            cond = list(cond)  # make a copy of the list in case it gets mutated
 
         self.progress = False
         static_stop_times = []
@@ -3074,8 +3185,8 @@ class Simulation:
                 new_conds.append((ts - self.round_time()) + cond[i])
             else:
 
-                def f(sim):
-                    return cond[i](sim) and sim.round_time() >= ts
+                def f(sim, c=cond[i]):
+                    return c(sim) and sim.round_time() >= ts
 
                 new_conds.append(f)
 
@@ -3128,7 +3239,7 @@ class Simulation:
 
         return h
 
-    def run_k_points(self, t: float = None, k_points: List[Vector3Type] = None):
+    def run_k_points(self, t: float = None, k_points: list[Vector3Type] = None):
         """
         Given a list of `Vector3`, `k_points` of *k* vectors, runs a simulation for each
         *k* point (i.e. specifying Bloch-periodic boundary conditions) and extracts the
@@ -3359,7 +3470,7 @@ class Simulation:
                     zip(freqs, *[func(f) for f in energys]),
                 )
 
-    def display_electric_energy(self, *energys: List[DftEnergy]):
+    def display_electric_energy(self, *energys: list[DftEnergy]):
         """
         Given a number of energy objects, this displays a comma-separated table of
         frequencies and energy density spectra for the electric fields prefixed by
@@ -3369,7 +3480,7 @@ class Simulation:
         """
         self._display_energy("electric", get_electric_energy, energys)
 
-    def display_magnetic_energy(self, *energys: List[DftEnergy]):
+    def display_magnetic_energy(self, *energys: list[DftEnergy]):
         """
         Given a number of energy objects, this displays a comma-separated table of
         frequencies and energy density spectra for the magnetic fields prefixed by
@@ -3379,7 +3490,7 @@ class Simulation:
         """
         self._display_energy("magnetic", get_magnetic_energy, energys)
 
-    def display_total_energy(self, *energys: List[DftEnergy]):
+    def display_total_energy(self, *energys: list[DftEnergy]):
         """
         Given a number of energy objects, this displays a comma-separated table of
         frequencies and energy density spectra for the total fields "total_energy1:" or
@@ -3974,9 +4085,15 @@ class Simulation:
 
         return self.fields.modal_volume_in_box(box)
 
-    def solve_cw(self, tol=1e-8, maxiters=10000, L=2):
+    # Roundoff error limits the attainable accuracy of solve_cw: in single precision,
+    # tolerances much below this cause the iterative solver to stagnate or diverge.
+    _SINGLE_PRECISION_CW_TOL = 1e-5
+
+    def solve_cw(self, tol=None, maxiters=10000, L=2):
         if self.fields is None:
             raise RuntimeError("Fields must be initialized before using solve_cw")
+        if tol is None:
+            tol = self._SINGLE_PRECISION_CW_TOL if mp.is_single_precision() else 1e-8
         self._evaluate_dft_objects()
         return self.fields.solve_cw(tol, maxiters, L)
 
@@ -3986,16 +4103,25 @@ class Simulation:
         if self.fields is None:
             raise RuntimeError("Fields must be initialized before using solve_cw")
         if cwtol is None:
-            cwtol = (
-                tol * 1e-3
-            )  # solve CW problems much more accurately than eigenvalue tolerance
+            # solve CW problems much more accurately than eigenvalue tolerance,
+            # but not beyond the accuracy attainable in single precision
+            cwtol = tol * 1e-3
+            if mp.is_single_precision():
+                cwtol = max(cwtol, self._SINGLE_PRECISION_CW_TOL)
         self._evaluate_dft_objects()
         eigfreq = np.array(0, dtype=np.complex128)
         if guessfreq is None:
-            self.fields.solve_cw(cwtol, cwmaxiters, L, eigfreq, tol, maxiters)
+            converged = self.fields.solve_cw(
+                cwtol, cwmaxiters, L, eigfreq, tol, maxiters
+            )
         else:
-            self.fields.solve_cw(
+            converged = self.fields.solve_cw(
                 cwtol, cwmaxiters, guessfreq, L, eigfreq, tol, maxiters
+            )
+        if not converged:
+            warnings.warn(
+                f"solve_eigfreq did not converge to tol={tol}; returning the last estimate",
+                RuntimeWarning,
             )
         return eigfreq.item()
 
@@ -4088,15 +4214,16 @@ class Simulation:
 
     def get_array(
         self,
-        component: int = None,
-        vol: Volume = None,
-        center: Vector3Type = None,
-        size: Vector3Type = None,
-        cmplx: bool = None,
-        arr: Optional[np.ndarray] = None,
+        component: int,
+        vol: Volume | None = None,
+        center: Vector3Type | None = None,
+        size: Vector3Type | None = None,
+        *,
+        cmplx: bool | None = None,
+        arr: np.ndarray | None = None,
         frequency: float = 0,
         snap: bool = False,
-    ):
+    ) -> np.ndarray:
         """
         Returns a slice of the materials or time-domain fields over a subregion of the cell at the
         current simulation time as a NumPy array. The materials/fields are centered on the Yee-grid voxels
@@ -4116,13 +4243,20 @@ class Simulation:
         + **`cmplx` [ `boolean` ]** — If `True`, return complex-valued data otherwise return
           real-valued data (default).
 
-        + **`arr` [ `numpy.ndarray` ]** — Optional parameter to pass a pre-allocated NumPy array of the correct size and
-          type (either `numpy.float32` or `numpy.float64` depending on the [floating-point precision
-          of the fields and materials](Build_From_Source.md#floating-point-precision-of-the-fields-and-materials-arrays))
-          which will be overwritten with the field/material data instead of allocating a
-          new array.  Normally, this will be the array returned from a previous call to
-          `get_array` for a similar slice, allowing one to re-use `arr` (e.g., when
-          fetching the same slice repeatedly at different times).
+        + **`arr` [ `numpy.ndarray` ]** — Optional pre-allocated NumPy array which is
+          overwritten with the field/material data instead of allocating a new array,
+          e.g. to re-use one buffer when fetching the same slice repeatedly at different
+          times. It must match the slice exactly, otherwise a `ValueError` is raised:
+            - **shape:** obtain it beforehand, without fetching any data, from
+              [`get_array_slice_dimensions`](#Simulation.get_array_slice_dimensions)
+              with the same region (leave its `component` argument at the default; see
+              its documentation for an example);
+            - **dtype:** `numpy.complex64`/`numpy.complex128` for a complex slice and
+              `numpy.float32`/`numpy.float64` otherwise, according to the
+              [floating-point precision of the fields and materials](Build_From_Source.md#floating-point-precision-of-the-fields-and-materials-arrays)
+              (`meep.is_single_precision()`). Pass `cmplx` explicitly when using `arr`,
+              since its default depends on whether the fields are complex;
+            - **layout:** C-contiguous and writeable.
 
         + **`frequency` [ `number` ]** — The frequency at which the average eigenvalue of the
           $\\varepsilon$ and $\\mu$ tensors are evaluated. Defaults to 0 which is the
@@ -4154,51 +4288,70 @@ class Simulation:
         boundaries. The key point is that if you pass the same value for the `size`
         parameter, or use the default, the slicing routines always give you the same-size
         array for all components. You should *not* try to predict the exact size of these
-        arrays; rather, you should simply rely on Meep's output.
+        arrays yourself; rather, rely on Meep: use the shape of the returned array, or call
+        [`get_array_slice_dimensions`](#Simulation.get_array_slice_dimensions) with the
+        same region to obtain it in advance.
+
+        This routine is *collective*: it performs an MPI all-reduce internally and must
+        therefore be called by every process. Calling it from only one process (e.g.,
+        inside an `if meep.am_master():` block) will deadlock.
         """
-        if component is None:
-            raise ValueError("component is required")
-        if isinstance(component, mp.Volume) or isinstance(component, mp.volume):
-            raise ValueError("The first argument must be the component")
+        if isinstance(component, (mp.Volume, mp.volume)):
+            raise TypeError("The first argument must be the component")
+        _check_component(component)
+
+        # `frequency` is only consumed when evaluating chi1inv, so it is
+        # meaningless for anything but the material components. Silently
+        # ignoring it (and, worse, silently promoting the result to complex)
+        # hides a mistake in the caller's script.
+        if frequency != 0 and component not in (mp.Dielectric, mp.Permeability):
+            raise ValueError(
+                "frequency is only meaningful for mp.Dielectric and mp.Permeability, "
+                f"but component is {component}"
+            )
+
+        v = self._volume_or_total(vol, center, size)
 
         dim_sizes = np.zeros(3, dtype=np.uintp)
-
-        if vol is None and center is None and size is None:
-            v = self.fields.total_volume()
-        else:
-            v = self._volume_from_kwargs(vol, center, size)
-
-        _, dirs = mp._get_array_slice_dimensions(
+        rank, _ = mp._get_array_slice_dimensions(
             self.fields, v, dim_sizes, not snap, snap
         )
 
-        dims = [s for s in dim_sizes if s != 0]
+        dims = tuple(int(s) for s in dim_sizes[:rank])
 
         if cmplx is None:
             cmplx = frequency != 0 or (
                 component < mp.Dielectric and not self.fields.is_real
             )
 
-        if arr is not None:
-            if cmplx and not np.iscomplexobj(arr):
-                raise ValueError(
-                    "Requested a complex slice, but provided array of type {}.".format(
-                        arr.dtype
-                    )
-                )
-
-            for a, b in zip(arr.shape, dims):
-                if a != b:
-                    fmt = "Expected dimensions {}, but got {}"
-                    raise ValueError(fmt.format(dims, arr.shape))
-
-            arr = np.require(arr, requirements=["C", "W"])
-
+        if mp.is_single_precision():
+            dtype = np.dtype(np.complex64 if cmplx else np.float32)
         else:
-            if mp.is_single_precision():
-                arr = np.zeros(dims, dtype=np.complex64 if cmplx else np.float32)
-            else:
-                arr = np.zeros(dims, dtype=np.complex128 if cmplx else np.float64)
+            dtype = np.dtype(np.complex128 if cmplx else np.float64)
+
+        if arr is not None:
+            # The SWIG typemap for the slice buffer is a bare pointer cast with
+            # no dtype/shape/continuity check, so every one of these guards is
+            # load-bearing: getting any of them wrong corrupts the heap.
+            if not isinstance(arr, np.ndarray):
+                raise TypeError(
+                    f"arr must be a numpy.ndarray, got {type(arr).__name__}"
+                )
+            if arr.dtype != dtype:
+                raise ValueError(
+                    f"Expected an array of dtype {dtype}, but got {arr.dtype}."
+                )
+            if arr.shape != dims:
+                raise ValueError(
+                    f"Expected an array of shape {dims}, but got {arr.shape}."
+                )
+            if not arr.flags["C_CONTIGUOUS"] or not arr.flags["WRITEABLE"]:
+                raise ValueError(
+                    "arr must be a C-contiguous, writeable array; otherwise the "
+                    "field data cannot be written into it in place."
+                )
+        else:
+            arr = np.zeros(dims, dtype=dtype)
 
         if np.iscomplexobj(arr):
             self.fields.get_complex_array_slice(v, component, arr, frequency, snap)
@@ -4209,61 +4362,95 @@ class Simulation:
 
     def get_dft_array(
         self,
-        dft_obj: DftObj = None,
-        component: int = None,
-        num_freq: int = None,
-    ):
+        dft_obj: DftObj,
+        component: int,
+        num_freq: int,
+    ) -> np.ndarray:
         """
         Returns the Fourier-transformed fields as a NumPy array. The type is either `numpy.complex64`
         or `numpy.complex128` depending on the [floating-point precision of the fields](Build_From_Source.md#floating-point-precision-of-the-fields-and-materials-arrays). The DFT fields are centered on the Yee-grid voxels using bilinear interpolation of the nearest Yee-grid points.
 
-        + **`dft_obj` [ `DftObj` class ]** — A `dft_flux`, `dft_force`, `dft_fields`, or `dft_near2far` object
-          obtained from calling the appropriate `add` function (e.g., `mp.add_flux`).
+        + **`dft_obj` [ `DftObj` class ]** — A `dft_flux`, `dft_force`, `dft_energy`, `dft_fields`,
+          or `dft_near2far` object obtained from calling the appropriate `add` function
+          (e.g., `mp.add_flux`).
 
         + **`component` [ `component` constant ]**— The field component (e.g., `meep.Ez`).
 
         + **`num_freq` [ `int` ]** — The index of the frequency. An integer in the range `0...nfreq-1`,
           where `nfreq` is the number of frequencies stored in `dft_obj` as set by the
           `nfreq` parameter to `add_dft_fields`, `add_flux`, etc.
+
+        If `component` vanishes everywhere by symmetry, the return value is a
+        zero-dimensional array containing zero.
+
+        This routine is *collective*: it performs an MPI all-reduce internally and
+        must therefore be called by every process. Calling it from only one process
+        (e.g., inside an `if meep.am_master():` block) will deadlock.
         """
-        if not self.dft_objects:
+        if self.fields is None:
             raise RuntimeError(
-                "DFT monitor dft_obj must be initialized before calling get_dft_array"
+                "Fields must be initialized before calling get_dft_array; "
+                "call Simulation.init_sim() or Simulation.run() first"
             )
+        if dft_obj is None:
+            raise ValueError("dft_obj is required")
+        _check_component(component)
 
-        if hasattr(dft_obj, "swigobj"):
-            dft_swigobj = dft_obj.swigobj
-        else:
-            dft_swigobj = dft_obj
+        # `DftObj.swigobj` is created lazily, so a monitor that has not been
+        # through `_evaluate_dft_objects` yet must be initialized here rather
+        # than reported as an "invalid dft object".
+        dft_swigobj = (
+            dft_obj.ensure_swigobj() if isinstance(dft_obj, DftObj) else dft_obj
+        )
 
-        if type(dft_swigobj) is mp.dft_fields:
-            return mp.get_dft_fields_array(
-                self.fields, dft_swigobj, component, num_freq
-            )
-        elif type(dft_swigobj) is mp.dft_flux:
-            return mp.get_dft_flux_array(self.fields, dft_swigobj, component, num_freq)
-        elif type(dft_swigobj) is mp.dft_force:
-            return mp.get_dft_force_array(self.fields, dft_swigobj, component, num_freq)
-        elif type(dft_swigobj) is mp.dft_near2far:
-            return mp.get_dft_near2far_array(
-                self.fields, dft_swigobj, component, num_freq
-            )
-        else:
+        getter = _DFT_ARRAY_GETTERS.get(type(dft_swigobj))
+        if getter is None:
             raise ValueError(f"Invalid type of dft object: {dft_swigobj}")
 
-    def get_source(self, component, vol=None, center=None, size=None):
+        # Evaluating the material at the DFT grid points goes through the
+        # collective fields::get_eps/get_mu once per locally owned point, which
+        # does not line up across processes. See the FIXME in
+        # fields::process_dft_component.
+        if component in (mp.Dielectric, mp.Permeability) and mp.count_processors() > 1:
+            raise ValueError(
+                f"get_dft_array for component {component} is not supported with "
+                "more than one MPI process; use "
+                "get_array(component, vol=dft_obj.where) instead"
+            )
+
+        # Validate `num_freq` here rather than letting it reach C++: the check in
+        # dft_chunk::process_dft_component calls meep::abort, and under MPI that
+        # only fires on the ranks that own a matching chunk, so the remaining
+        # ranks hang in the subsequent all-reduce.
+        nfreq = len(dft_swigobj.freq)
+        if not isinstance(num_freq, (int, np.integer)) or not 0 <= num_freq < nfreq:
+            raise ValueError(
+                f"num_freq must be an integer in the range of [0, {nfreq}], "
+                f"but got {num_freq!r}"
+            )
+
+        return getter(self.fields, dft_swigobj, component, num_freq)
+
+    def get_source(
+        self,
+        component: int,
+        vol: Volume | None = None,
+        center: Vector3Type | None = None,
+        size: Vector3Type | None = None,
+    ) -> np.ndarray:
         """
         Return an array of complex values of the [source](#source) amplitude for
         `component` over the given `vol` or `center`/`size`. The array has the same
         dimensions as that returned by [`get_array`](#array-slices).
         Not supported for [cylindrical coordinates](Python_Tutorials/Cylindrical_Coordinates.md).
+
+        This routine is *collective* and must be called by every process.
         """
-        if vol is None and center is None and size is None:
-            v = self.fields.total_volume()
-        else:
-            v = self._volume_from_kwargs(vol, center, size)
+        _check_component(component)
+        self._require_not_cylindrical("get_source")
+        v = self._volume_or_total(vol, center, size)
         dim_sizes = np.zeros(3, dtype=np.uintp)
-        mp._get_array_slice_dimensions(self.fields, v, dim_sizes, True, False)
+        rank, _ = mp._get_array_slice_dimensions(self.fields, v, dim_sizes, True, False)
         dims = [s for s in dim_sizes if s != 0]
         arr = np.zeros(
             dims, dtype=np.complex64 if mp.is_single_precision() else np.complex128
@@ -4272,8 +4459,14 @@ class Simulation:
         return arr
 
     def get_array_metadata(
-        self, vol=None, center=None, size=None, dft_cell=None, return_pw=False
-    ):
+        self,
+        vol: Volume | None = None,
+        center: Vector3Type | None = None,
+        size: Vector3Type | None = None,
+        *,
+        dft_cell: DftObj | None = None,
+        return_pw: bool = False,
+    ) -> np.ndarray:
         """
         This routine provides geometric information useful for interpreting the arrays
         returned by `get_array` or `get_dft_array` for the spatial region defined by `vol`
@@ -4305,59 +4498,162 @@ class Simulation:
         the *two* elements corresponding to the nearest Yee grid points into a *single*
         element using linear interpolation.
 
-        If `return_pw=True`, the return value is a 2-tuple `(p,w)` where `p` (points) is a
-        list of `mp.Vector3`s with the same dimensions as `w` (weights). Otherwise, by
-        default the return value is a 4-tuple `(x,y,z,w)`.
+        The return value is an `ArrayMetadata` named tuple, so it can be unpacked as
+        `x, y, z, w = sim.get_array_metadata(...)` or accessed by name as `meta.w`.
+        It also carries a `points` property holding the grid points as an array of
+        `mp.Vector3`s shaped like `w`:
+
+        ```python
+        meta = sim.get_array_metadata(vol=box)
+        integral = np.sum(meta.w * f(meta.points))
+        ```
+
+        The `return_pw` argument is deprecated; when `True` the return value is instead
+        a 2-tuple `(p, w)`, equivalent to `(meta.points, meta.w)`.
+
+        Note that `w` always corresponds to the collapsed (`snap=False`) grid slice, so it
+        matches the array returned by `get_array(..., snap=False)` but not necessarily the
+        one returned by `get_array(..., snap=True)`.
+
+        This routine is *collective* and must be called by every process.
         """
-        if dft_cell:
+        self._require_not_cylindrical("get_array_metadata")
+        if dft_cell is not None:
             vol = dft_cell.where
-        if vol is None and center is None and size is None:
-            v = self.fields.total_volume()
-        else:
-            v = self._volume_from_kwargs(vol, center, size)
-        xyzw_vector = self.fields.get_array_metadata(v)
+            center = size = None
+        v = self._volume_or_total(vol, center, size)
+        # `_get_array_metadata` returns the packed [NX, xtics, NY, ytics, NZ, ztics,
+        # weights] vector as a float64 NumPy array, so the slices below are views.
+        xyzw_vector = mp._get_array_metadata(self.fields, v)
         offset, tics = 0, []
-        for n in range(3):
+        for _ in range(3):
             N = int(xyzw_vector[offset])
             tics.append(xyzw_vector[offset + 1 : offset + 1 + N])
             offset += 1 + N
         wshape = [len(t) for t in tics if len(t) > 1]
         weights = np.reshape(xyzw_vector[offset:], wshape)
+        metadata = ArrayMetadata(*tics, weights)
         if return_pw:
-            points = [
-                mp.Vector3(x, y, z) for x in tics[0] for y in tics[1] for z in tics[2]
-            ]
-            return points, weights
-        return tuple(tics) + (weights,)
+            warnings.warn(
+                "the return_pw argument of get_array_metadata is deprecated; "
+                "use the `points` and `w` attributes of the returned ArrayMetadata",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            return metadata.points, metadata.w
+        return metadata
 
-    def get_array_slice_dimensions(self, component, vol=None, center=None, size=None):
+    def get_array_slice_dimensions(
+        self,
+        component: int = mp.Centered,
+        vol: Volume | None = None,
+        center: Vector3Type | None = None,
+        size: Vector3Type | None = None,
+    ) -> SliceDimensions:
         """
-        Computes the dimensions of an array slice for a particular `component` (`mp.Ez`, `mp.Ey`, etc.).
+        Returns the shape of the array that [`get_array`](#array-slices) would return
+        for the given region, without fetching any field data. Its main use is sizing a
+        pre-allocated buffer to pass as the `arr` argument of `get_array`, so that a slice
+        fetched repeatedly (e.g. at every timestep) re-uses one array from the first call:
 
-        Accepts either a volume object (`vol`), or a `center` and `size` `Vector3` pair.
+        ```python
+        dims, _, _ = sim.get_array_slice_dimensions(vol=box)
+        arr = np.empty(dims, dtype=np.float32 if mp.is_single_precision() else np.float64)
 
-        Returns a tuple containing the dimensions (`dim_sizes`), a `Vector3` object
-        corresponding to the minimum corner of the volume (`min_corner`),
-        and a `Vector3` object corresponding to the maximum corner (`max_corner`).
+        def grab(sim):
+            sim.get_array(mp.Ez, vol=box, cmplx=False, arr=arr)  # filled in place
+
+        sim.run(mp.at_every(1, grab), until=100)
+        ```
+
+        The shape is the same for every component and does not depend on `get_array`'s
+        `snap` argument. (`arr` must also have the right dtype; see `get_array`.)
+
+        + **`vol` [ `Volume` ]**, **`center`, `size` [ `Vector3` ]** — The region,
+          specified either as a `Volume` or as a `center`/`size` pair, exactly as passed
+          to `get_array`. If none are given, the entire cell is used.
+
+        + **`component` [ `component` constant ]** — The grid on which the data lives.
+          Defaults to `mp.Centered`, the centered grid at the middle of each Yee cell,
+          which is where `get_array` places all of its data. **Leave this at its default
+          unless you actually have data on the Yee grid** (see below); in particular, do
+          *not* pass the component you are about to fetch with `get_array`, which can
+          give the wrong shape.
+
+        **Yee-grid data.** These come only from `get_dft_array` applied to a monitor
+        created by one of:
+
+        - `add_dft_fields(..., yee_grid=True)`
+        - `add_mode_monitor(..., yee_grid=True)`
+        - `add_near2far` (always)
+        - `add_force` with the force `direction` normal to the region (including the
+          default `mp.AUTOMATIC`); a tangential force uses the centered grid.
+
+        For those, pass the field component (e.g. `mp.Ez`) that you will fetch: each
+        component lives on its own Yee sublattice, so the shapes can differ by one between
+        components. All other DFT monitors (`add_dft_fields` and `add_mode_monitor` without
+        `yee_grid=True`, `add_flux`, `add_energy`, and tangential `add_force`) are on the
+        centered grid like `get_array`.
+
+        ```python
+        mon = sim.add_near2far(fcen, 0, 1, mp.Near2FarRegion(volume=line))
+        ...
+        dims, _, _ = sim.get_array_slice_dimensions(mp.Ez, vol=line)
+        assert dims == sim.get_dft_array(mon, mp.Ez, 0).shape
+        ```
+
+        Returns a `SliceDimensions` named tuple `(dim_sizes, min_corner, max_corner)`:
+
+        + `dim_sizes` is a tuple equal to the `shape` of the corresponding array. Empty
+          (zero-thickness) dimensions of the region are collapsed away, so the tuple has
+          one entry per non-singleton dimension; it is `()` for a single point.
+        + `min_corner` and `max_corner` are `Vector3`s holding the extreme grid points on
+          the chosen grid. In a collapsed direction they are the two grid points the data
+          were interpolated from, which bracket the plane rather than lie on it. (For the
+          coordinates of every grid point of a centered-grid slice, and integration
+          weights, use `get_array_metadata`, which does not apply to Yee-grid data.)
+
+        DFT monitors created with the internal `persist=True` option of `add_dft_fields`
+        (used by the adjoint solver) are padded by one grid cell on every side, so their
+        arrays are larger than `dim_sizes`.
+
+        This routine is *collective*: like `get_array`, it must be called by every
+        process.
         """
-        if vol is None and center is None and size is None:
-            v = self.fields.total_volume()
-        else:
-            v = self._volume_from_kwargs(vol, center, size)
+        if self.fields is None:
+            raise RuntimeError(
+                "Fields must be initialized before calling get_array_slice_dimensions; "
+                "call Simulation.init_sim() or Simulation.run() first"
+            )
+        _check_component(component)
+        # The centered grid (Dielectric, alias Centered; Permeability maps onto the
+        # same grid in loop_in_chunks), or the Yee sublattice of a field component the
+        # grid actually carries. Anything else either aborts inside loop_in_chunks
+        # (e.g. mp.Er in 2d Cartesian) or silently returns a meaningless shape (e.g.
+        # mp.NO_COMPONENT, or mp.Ez in 1d).
+        if component not in (mp.Dielectric, mp.Permeability) and not (
+            mp.Ex <= component <= mp.Bz and self.fields.gv.has_field(component)
+        ):
+            raise ValueError(
+                f"component must be mp.Centered (the default) or a field component "
+                f"present in this simulation's grid, got {component}"
+            )
+        v = self._volume_or_total(vol, center, size)
         dim_sizes = np.zeros(3, dtype=np.uintp)
         corners = []
-        _, _ = mp._get_array_slice_dimensions(
-            self.fields, v, dim_sizes, False, False, component, corners
+        # Empty dimensions are collapsed exactly as get_array and get_dft_array do,
+        # then the result is truncated to the reported rank.
+        rank, _ = mp._get_array_slice_dimensions(
+            self.fields, v, dim_sizes, True, False, component, corners
         )
-        dim_sizes[dim_sizes == 0] = 1
-        min_corner = corners[0]
-        max_corner = corners[1]
-        return dim_sizes, min_corner, max_corner
+        return SliceDimensions(
+            tuple(int(s) for s in dim_sizes[:rank]), corners[0], corners[1]
+        )
 
     def get_eigenmode_coefficients(
         self,
         flux: DftFlux,
-        bands: Union[List[int], DiffractedPlanewave],
+        bands: list[int] | DiffractedPlanewave,
         eig_parity: int = mp.NO_PARITY,
         eig_vol: Volume = None,
         eig_resolution: float = 0,
@@ -4994,14 +5290,14 @@ class Simulation:
 
     def plot1D(
         self,
-        ax: Optional[Axes] = None,
-        frequency: Optional[float] = None,
-        index_parameters: Optional[dict] = None,
-        pml_parameters: Optional[dict] = None,
-        pec_parameters: Optional[dict] = None,
-        source_parameters: Optional[dict] = None,
-        monitor_parameters: Optional[dict] = None,
-        legend_parameters: Optional[dict] = None,
+        ax: Axes | None = None,
+        frequency: float | None = None,
+        index_parameters: dict | None = None,
+        pml_parameters: dict | None = None,
+        pec_parameters: dict | None = None,
+        source_parameters: dict | None = None,
+        monitor_parameters: dict | None = None,
+        legend_parameters: dict | None = None,
         show_index: bool = True,
         show_boundary_layers: bool = True,
         show_pec: bool = True,
@@ -5117,18 +5413,18 @@ class Simulation:
 
     def plot2D(
         self,
-        ax: Optional[Axes] = None,
-        output_plane: Optional[Volume] = None,
+        ax: Axes | None = None,
+        output_plane: Volume | None = None,
         fields: Optional = None,
         labels: bool = False,
         label_geometry: bool = True,
-        eps_parameters: Optional[dict] = None,
-        boundary_parameters: Optional[dict] = None,
-        source_parameters: Optional[dict] = None,
-        monitor_parameters: Optional[dict] = None,
-        field_parameters: Optional[dict] = None,
-        colorbar_parameters: Optional[dict] = None,
-        frequency: Optional[float] = None,
+        eps_parameters: dict | None = None,
+        boundary_parameters: dict | None = None,
+        source_parameters: dict | None = None,
+        monitor_parameters: dict | None = None,
+        field_parameters: dict | None = None,
+        colorbar_parameters: dict | None = None,
+        frequency: float | None = None,
         show_epsilon: bool = True,
         show_sources: bool = True,
         show_monitors: bool = True,
@@ -5179,7 +5475,16 @@ class Simulation:
         * `eps_parameters`: a `dict` of optional plotting parameters that override the
           default parameters for the geometry.
             - `interpolation='spline36'`: interpolation algorithm used to upsample the pixels.
-            - `cmap='binary'`: the color map of the geometry
+            - `interpolation_stage='rgba'`: whether the interpolation is applied to the colors
+              (`'rgba'`) or to the permittivity values before they are mapped to colors (`'data'`).
+              Interpolating the permittivity overshoots at sharp interfaces and produces spurious
+              values (e.g., below 1 next to vacuum) that are drawn in the wrong colors.
+            - `cmap='binary'`: the color map of the geometry for permittivities $\\varepsilon \\geq 1$.
+              Vacuum ($\\varepsilon = 1$) is drawn in the low-end color of `cmap` (white for `'binary'`).
+            - `cmap_negative='YlOrBr'`: the color map for permittivities $\\varepsilon < 1$, such as
+              the negative real part of the permittivity of a metal at optical frequencies. Its
+              low end is used just below $\\varepsilon = 1$ and its high end at the smallest permittivity.
+              Ignored if `norm`, `vmin`, or `vmax` is specified.
             - `alpha=1.0`: transparency of geometry
             - `contour=False`: if `True`, plot a contour of the geometry rather than its image
             - `contour_linewidth=1`: line width of the contour lines if `contour=True`
@@ -5190,6 +5495,10 @@ class Simulation:
             - `resolution=None`: the resolution of the $\\varepsilon$ grid. Defaults to the
               `resolution` of the `Simulation` object.
             - `colorbar=False`: whether to add a colorbar to the plot's parent Figure based on epsilon values.
+            - `pec_color='darkred'`: the color used to draw perfect metals / perfect
+              electric conductors, whose permittivity is $-\\infty$. Drawing these
+              separately keeps them from saturating the color scale of the
+              finite-permittivity materials.
         * `boundary_parameters`: a `dict` of optional plotting parameters that override
           the default parameters for the boundary layers.
             - `alpha=1.0`: transparency of boundary layers
@@ -5272,24 +5581,88 @@ class Simulation:
         return vis.plot_fields(self, **kwargs)
 
     def plot3D(
-        self, save_to_image: bool = False, image_name: str = "sim.png", **kwargs
+        self,
+        save_to_image: bool = False,
+        image_name: str = "sim.png",
+        backend: str = "native",
+        html_name: str | None = None,
+        nlevels: int | None = None,
+        eps_parameters: dict | None = None,
+        **kwargs,
     ):
         """
-        Uses vispy to render a 3D scene of the simulation object. The simulation object must be 3D.
-        Can also be embedded in Jupyter notebooks.
+        Renders a 3D scene of the simulation object. The simulation object must be 3D.
 
-        Args:
-            save_to_image: if True, saves the image to a file
-            image_name: the name of the image file to save to
+        Two backends are available:
 
-        kwargs: Camera settings.
-            scale_factor: float, camera zoom factor
-            azimuth: float, azimuthal angle in degrees
-            elevation: float, elevation angle in degrees
+        * `"native"` (default) uses [vispy](https://vispy.org) to open an interactive
+          OpenGL window on the desktop, and is the only backend that supports
+          `save_to_image`.
+
+        * `"html"` uses [plotly](https://plotly.com/python) to build a viewer that
+          supports rotate (left-drag), pan (right-drag), and zoom (scroll) inside a
+          browser. Individual classes of object — each material, the sources, the
+          monitors, the PML, and the cell — can be toggled from the legend. Passing
+          `html_name` writes a self-contained HTML document that can be opened
+          directly or embedded in a page using an `iframe` object, and implies
+          `backend="html"`. Without `html_name` the figure is displayed inline when
+          running under Jupyter and in a new browser tab otherwise.
+
+        **Parameters:**
+
+        * `save_to_image`: if True, saves the image to a file. `"native"` backend only.
+        * `image_name`: the name of the image file to save to.
+        * `backend`: `"native"` or `"html"`.
+        * `html_name`: path of the HTML document to write. Implies `backend="html"`.
+        * `nlevels`: maximum number of material isosurfaces. If None, at most 10
+            evenly distributed material levels are rendered. Fewer are used when
+            the structure has fewer distinct non-background levels.
+        * `eps_parameters`: a `dict` of optional parameters that override the
+            default parameters for the geometry.
+            - `frequency=None`: for materials with a [frequency-dependent
+              permittivity](Materials.md#material-dispersion) $\\varepsilon(f)$, specifies the
+              frequency $f$ (in Meep units) of the real part of the permittivity to use in the
+              plot. Defaults to the `frequency` parameter of the [Source](#source) object.
+
+        **kwargs for the `"native"` backend: Camera settings.**
+
+        * `scale_factor`: float, camera zoom factor
+        * `azimuth`: float, azimuthal angle in degrees
+        * `elevation`: float, elevation angle in degrees
+
+        **kwargs for the `"html"` backend:**
+
+        * `grid_resolution`: float, samples per unit length used to extract the
+            material isosurfaces. Defaults to the simulation resolution.
+        * `max_grid_points`: int, upper bound on the total number of samples. The
+            sampling grid is scaled down uniformly if `grid_resolution` would
+            exceed it, since every vertex is serialized into the document.
+        * `opacity`: float, opacity of the material isosurfaces. Note that plotly
+            depth-sorts translucent surfaces per-trace rather than per-fragment,
+            so pass 1.0 if overlapping materials render incorrectly.
+        * `azimuth`: float, azimuthal angle in degrees
+        * `elevation`: float, elevation angle in degrees,
+        * `zoom`: float, camera zoom factor; larger is closer
+        * `title`: str, title drawn above the scene
+        * `include_plotlyjs`: bool or str, how plotly.js is bundled into the HTML.
+            True (default) inlines it, making the document self-contained but
+            adding several MB; `"cdn"` loads it from the network instead.
+        * `show`: bool, whether to display the figure when `html_name` is not given
+
+        Returns the vispy canvas or the plotly `Figure`, depending on the backend.
         """
         import meep.visualization as vis
 
-        return vis.plot3D(self, save_to_image, image_name, **kwargs)
+        return vis.plot3D(
+            self,
+            save_to_image,
+            image_name,
+            backend=backend,
+            html_name=html_name,
+            nlevels=nlevels,
+            eps_parameters=eps_parameters,
+            **kwargs,
+        )
 
     def visualize_chunks(self):
         """
