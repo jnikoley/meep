@@ -1560,8 +1560,9 @@ class Simulation:
           Yee point instead of meshed as geometric objects. Each becomes one
           per-point gyrotropic susceptibility (bias vector and damping along/across it
           vary point by point), added after the geometry's materials. See
-          `meep.plasma_medium`. CPU stepping only for now: a GPU backend treats it as
-          a host-custom susceptibility.
+          `meep.plasma_medium`. The NVIDIA backend steps it natively (single GPU); pass
+          `accelerator_strict=False`, because its material arrays are initialized on
+          the host (one warning) before upload.
 
         + **`chunk_layout` [ `string` or `Simulation` instance or `BinaryPartition` class ]** —
           This will cause the `Simulation` to use the chunk layout described by either
