@@ -2,6 +2,7 @@ import itertools
 import os
 import re
 import sys
+import tempfile
 import unittest
 import warnings
 
@@ -10,16 +11,27 @@ import numpy as np
 
 import meep as mp
 
-try:
-    unicode
-except NameError:
-    unicode = str
+# The run time of the tests that only check that output files are produced (or
+# that otherwise do not depend on the field values), much shorter than the 200
+# time units used by the tests that compare against reference field values.
+SHORT_RUN = 20
 
 
 class TestSimulation(unittest.TestCase):
 
     fname_base = re.sub(r"\.py$", "", os.path.split(sys.argv[0])[1])
-    fname = fname_base + "-ez-000200.00.h5"
+    fname = fname_base + f"-ez-{SHORT_RUN:09.2f}.h5"
+
+    # permittivity of examples/cyl-ellipsoid.py (in the C++ tests directory)
+    eps_input_path = os.path.abspath(
+        os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "..",
+            "..",
+            "tests",
+            "cyl-ellipsoid-eps-ref.h5",
+        )
+    )
 
     def setUp(self):
         print(f"Running {self._testMethodName}")
@@ -230,17 +242,17 @@ class TestSimulation(unittest.TestCase):
         sim = self.init_simple_simulation()
         output_dir = os.path.join(self.temp_dir, "simulation-out")
         sim.use_output_directory(output_dir)
-        sim.run(mp.at_end(mp.output_efield_z), until=200)
+        sim.run(mp.at_end(mp.output_efield_z), until=SHORT_RUN)
 
         self.assertTrue(os.path.exists(os.path.join(output_dir, self.fname)))
 
     def test_at_time(self):
         sim = self.init_simple_simulation()
         sim.use_output_directory(self.temp_dir)
-        sim.run(mp.at_time(100, mp.output_efield_z), until=200)
+        sim.run(mp.at_time(SHORT_RUN / 2, mp.output_efield_z), until=SHORT_RUN)
 
         fname = os.path.join(
-            self.temp_dir, f"{sim.get_filename_prefix()}-ez-000100.00.h5"
+            self.temp_dir, f"{sim.get_filename_prefix()}-ez-{SHORT_RUN / 2:09.2f}.h5"
         )
 
         self.assertTrue(os.path.exists(fname))
@@ -257,16 +269,49 @@ class TestSimulation(unittest.TestCase):
 
         self.assertTrue(done[0])
 
+    def test_run_until_list(self):
+        # The run stops as soon as any condition in the list is true.
+        sim = self.init_simple_simulation()
+        sim.run(until=[5, 10])
+        self.assertAlmostEqual(sim.meep_time(), 5, delta=0.1)
+
+        # The list can be reused for another run.
+        sim = self.init_simple_simulation()
+        until = [5]
+        sim.run(until=until)
+        sim.run(until=until)
+        self.assertAlmostEqual(sim.meep_time(), 10, delta=0.1)
+
+    def test_run_until_after_sources_list(self):
+        sim = self.init_simple_simulation()
+        sim.init_sim()
+        ts = sim.fields.last_source_time()
+        sim.run(
+            until_after_sources=[
+                lambda sim: sim.meep_time() >= ts + 5,
+                lambda sim: sim.meep_time() >= ts + 20,
+            ]
+        )
+        self.assertAlmostEqual(sim.meep_time(), ts + 5, delta=0.1)
+
+        # A function followed by a number (issue #3132).
+        sim = self.init_simple_simulation()
+        sim.init_sim()
+        ts = sim.fields.last_source_time()
+        sim.run(until_after_sources=[lambda sim: False, 5])
+        self.assertAlmostEqual(sim.meep_time(), ts + 5, delta=0.1)
+
     def test_with_prefix(self):
         sim = self.init_simple_simulation()
         sim.use_output_directory(self.temp_dir)
         sim.run(
-            mp.with_prefix("test_prefix-", mp.at_end(mp.output_efield_z)), until=200
+            mp.with_prefix("test_prefix-", mp.at_end(mp.output_efield_z)),
+            until=SHORT_RUN,
         )
 
         fname = os.path.join(
             self.temp_dir,
-            (f"test_prefix-{sim.get_filename_prefix()}" + "-ez-000200.00.h5"),
+            f"test_prefix-{sim.get_filename_prefix()}-ez-{SHORT_RUN:09.2f}.h5",
         )
 
         self.assertTrue(os.path.exists(fname))
@@ -285,6 +330,38 @@ class TestSimulation(unittest.TestCase):
         sim._init_structure(k=mp.Vector3())
         self.assertEqual(sim.structure.gv.dim, mp.D2)
 
+    # volcyl used to test isinteger(rsize) rather than isinteger(rsize * a), so
+    # it warned about cells that are an exact number of pixels and stayed quiet
+    # about ones that are not.  The warning is printed by the master process
+    # only, hence the single-process guard.
+    @unittest.skipIf(mp.count_processors() > 1, "single-process test")
+    def test_volcyl_pixel_rounding_warning(self):
+        def build(rsize, zsize, resolution):
+            sys.stderr.flush()
+            saved_stderr = os.dup(2)
+            try:
+                with tempfile.TemporaryFile(mode="w+") as tmp:
+                    os.dup2(tmp.fileno(), 2)
+                    try:
+                        gv = mp.volcyl(rsize, zsize, resolution)
+                    finally:
+                        sys.stderr.flush()
+                        os.dup2(saved_stderr, 2)
+                    tmp.seek(0)
+                    return gv, tmp.read()
+            finally:
+                os.close(saved_stderr)
+
+        # exactly 5 pixels in r
+        gv, err = build(2.5, 0, 2)
+        self.assertEqual(gv.num_direction(mp.R), 5)
+        self.assertNotIn("integer number of pixels", err)
+
+        # 7.5 pixels in r, rounded up to 8
+        gv, err = build(3, 0, 2.5)
+        self.assertEqual(gv.num_direction(mp.R), 8)
+        self.assertIn("integer number of pixels", err)
+
     def test_infer_dimensions(self):
         sim = self.init_simple_simulation()
         self.assertEqual(sim.dimensions, 3)
@@ -296,8 +373,8 @@ class TestSimulation(unittest.TestCase):
         sim.use_output_directory(self.temp_dir)
         sim.filename_prefix = "test_in_volume"
         vol = mp.Volume(mp.Vector3(), size=mp.Vector3(x=2))
-        sim.run(mp.at_end(mp.in_volume(vol, mp.output_efield_z)), until=200)
-        fn = os.path.join(self.temp_dir, "test_in_volume-ez-000200.00.h5")
+        sim.run(mp.at_end(mp.in_volume(vol, mp.output_efield_z)), until=SHORT_RUN)
+        fn = os.path.join(self.temp_dir, f"test_in_volume-ez-{SHORT_RUN:09.2f}.h5")
         self.assertTrue(os.path.exists(fn))
 
     def test_in_point(self):
@@ -305,20 +382,13 @@ class TestSimulation(unittest.TestCase):
         sim.use_output_directory(self.temp_dir)
         sim.filename_prefix = "test_in_point"
         pt = mp.Vector3()
-        sim.run(mp.at_end(mp.in_point(pt, mp.output_efield_z)), until=200)
-        fn = os.path.join(self.temp_dir, "test_in_point-ez-000200.00.h5")
+        sim.run(mp.at_end(mp.in_point(pt, mp.output_efield_z)), until=SHORT_RUN)
+        fn = os.path.join(self.temp_dir, f"test_in_point-ez-{SHORT_RUN:09.2f}.h5")
         self.assertTrue(os.path.exists(fn))
 
     def test_epsilon_input_file(self):
         sim = self.init_simple_simulation()
-        eps_input_fname = "cyl-ellipsoid-eps-ref.h5"
-        eps_input_dir = os.path.abspath(
-            os.path.join(
-                os.path.dirname(os.path.abspath(__file__)), "..", "..", "tests"
-            )
-        )
-        eps_input_path = os.path.join(eps_input_dir, eps_input_fname)
-        sim.epsilon_input_file = eps_input_path
+        sim.epsilon_input_file = self.eps_input_path
 
         sim.run(until=200)
         fp = sim.get_field_point(mp.Ez, mp.Vector3(x=1))
@@ -328,15 +398,8 @@ class TestSimulation(unittest.TestCase):
 
     def test_numpy_epsilon(self):
         sim = self.init_simple_simulation()
-        eps_input_fname = "cyl-ellipsoid-eps-ref.h5"
-        eps_input_dir = os.path.abspath(
-            os.path.join(
-                os.path.dirname(os.path.abspath(__file__)), "..", "..", "tests"
-            )
-        )
-        eps_input_path = os.path.join(eps_input_dir, eps_input_fname)
 
-        with h5py.File(eps_input_path, "r") as f:
+        with h5py.File(self.eps_input_path, "r") as f:
             sim.default_material = f["eps"][()]
 
         sim.run(until=200)
@@ -348,7 +411,7 @@ class TestSimulation(unittest.TestCase):
     def test_set_materials(self):
         def change_geom(sim):
             t = sim.meep_time()
-            fn = t * 0.02
+            fn = t * 0.2
             geom = [
                 mp.Cylinder(
                     radius=3, material=mp.Medium(index=3.5), center=mp.Vector3(fn, fn)
@@ -388,17 +451,17 @@ class TestSimulation(unittest.TestCase):
             )
 
         sim.run(
-            mp.at_time(50, get_arr1),
-            mp.at_time(100, change_geom),
+            mp.at_time(0.25 * SHORT_RUN, get_arr1),
+            mp.at_time(0.5 * SHORT_RUN, change_geom),
             mp.at_end(get_arr2),
-            until=200,
+            until=SHORT_RUN,
         )
 
         self.assertFalse(np.array_equal(eps["arr1"], eps["arr2"]))
 
     def test_modal_volume_in_box(self):
         sim = self.init_simple_simulation()
-        sim.run(until=200)
+        sim.run(until=SHORT_RUN)
         vol = sim.fields.total_volume()
         self.assertAlmostEqual(
             sim.fields.modal_volume_in_box(vol), sim.modal_volume_in_box()
@@ -411,7 +474,7 @@ class TestSimulation(unittest.TestCase):
 
     def test_in_box_volumes(self):
         sim = self.init_simple_simulation()
-        sim.run(until=200)
+        sim.run(until=SHORT_RUN)
 
         tv = sim.fields.total_volume()
         v = mp.Volume(mp.Vector3(), size=mp.Vector3(5, 5))
@@ -533,6 +596,44 @@ class TestSimulation(unittest.TestCase):
         )
         h = mp.Harminv(mp.Ez, mp.Vector3(), 1, 1)
         check_warnings(sim, h, should_warn=False)
+
+    def test_py_do_harminv_sequence_types(self):
+        # Two decaying modes: f = 1.0 (Q = 200) and f = 1.2 (Q = 400).
+        dt = 0.05
+        t = np.arange(4000) * dt
+        sig = sum(
+            np.exp(-2j * np.pi * f * t - np.pi * f * t / Q)
+            for f, Q in [(1.0, 200), (1.2, 400)]
+        )
+        # Harminv defaults: fmin, fmax, maxbands, spectral_density, Q_thresh,
+        # rel_err_thresh, err_thresh, rel_amp_thresh, amp_thresh
+        args = (dt, 0.8, 1.4, 100, 1.1, 50, 1e40, 0.01, -1, -1)
+
+        # NumPy arrays (complex or real) and tuples must give the same
+        # result as a list instead of aborting the process.
+        ref = mp.py_do_harminv(list(sig), *args)
+        self.assertEqual(mp.py_do_harminv(tuple(sig), *args), ref)
+        self.assertEqual(mp.py_do_harminv(sig, *args), ref)
+
+        # Sanity check: every mode found is one of the input modes. Not
+        # requiring that *both* modes are found: for this noise-free signal
+        # the Harminv error estimates are at the level of roundoff, so which
+        # modes survive the error-threshold filtering in do_harminv depends
+        # on the LAPACK/BLAS implementation.
+        expected = np.array([1.0 - 0.0025j, 1.2 - 0.0015j])
+        self.assertTrue(ref)
+        for b in ref:
+            self.assertLess(np.min(np.abs(expected - b[0])), 1e-6)
+
+        self.assertEqual(
+            mp.py_do_harminv(np.real(sig), *args),
+            mp.py_do_harminv(list(np.real(sig)), *args),
+        )
+
+        with self.assertRaises(TypeError):
+            mp.py_do_harminv(1.0, *args)
+        with self.assertRaises(TypeError):
+            mp.py_do_harminv(["a", "b", "c"], *args)
 
     def test_vec_constructor(self):
         def assert_one(v):
@@ -687,7 +788,6 @@ class TestSimulation(unittest.TestCase):
         cell_size = mp.Vector3(10, 10)
         pml = [mp.PML(1)]
         center = mp.Vector3(2, -1)
-        result = []
         fcen = 0.15
         df = 0.1
 
@@ -714,7 +814,7 @@ class TestSimulation(unittest.TestCase):
             geometry=geometry,
             geometry_center=center,
         )
-        sim.run(until=50)
+        sim.run(until=SHORT_RUN)
         timing_data = sim.get_timing_data()
 
         # Non-exhaustive collection of steps where some time should be spent:

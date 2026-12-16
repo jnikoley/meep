@@ -91,8 +91,8 @@ bool same_material_phase_grid(const structure_chunk &current, const structure_ch
       current.gv.big_corner() != target.gv.big_corner())
     return false;
   for (int axis = 0; axis < 3; ++axis) {
-    const direction d = current.gv.yucky_direction(axis);
-    if (target.gv.yucky_direction(axis) != d ||
+    const direction d = current.gv.nested_loop_direction(axis);
+    if (target.gv.nested_loop_direction(axis) != d ||
         current.gv.num_direction(d) != target.gv.num_direction(d) ||
         current.gv.stride(d) != target.gv.stride(d))
       return false;

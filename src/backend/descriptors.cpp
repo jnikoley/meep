@@ -612,13 +612,13 @@ size_t legacy_flux_base(const grid_volume &gv, const ivec &begin,
                         size_t counts[3], ptrdiff_t strides[3]) {
   ptrdiff_t base = 0;
   for (int axis = 0; axis < 3; ++axis) {
-    const ptrdiff_t delta = begin.yucky_val(axis) - gv.little_corner().yucky_val(axis);
+    const ptrdiff_t delta = begin.nested_loop_val(axis) - gv.little_corner().nested_loop_val(axis);
     /* Match LOOP_OVER_IVECS exactly: Centered regions can differ in parity
        from gv.little_corner(), and the legacy macro deliberately uses
        truncating integer division here. */
     if (delta < 0)
       throw std::runtime_error("legacy flux region begins before its chunk grid");
-    const ptrdiff_t stride = gv.stride(gv.yucky_direction(axis));
+    const ptrdiff_t stride = gv.stride(gv.nested_loop_direction(axis));
     const ptrdiff_t coordinate = delta / 2;
     if (stride < 0 || (coordinate && stride > std::numeric_limits<ptrdiff_t>::max() / coordinate) ||
         base > std::numeric_limits<ptrdiff_t>::max() - coordinate * stride)
@@ -711,7 +711,7 @@ void build_legacy_flux_descriptors(fields &f, std::vector<LegacyFluxDescriptor> 
           term.lattice_shift = region.lattice_shift;
           term.symmetry_index = region.symmetry_index;
           for (int axis = 0; axis < 3; ++axis) {
-            const ptrdiff_t span = region.end.yucky_val(axis) - region.begin.yucky_val(axis);
+            const ptrdiff_t span = region.end.nested_loop_val(axis) - region.begin.nested_loop_val(axis);
             if (span < 0 || span % 2)
               throw std::runtime_error("legacy flux region has an invalid extent");
             term.counts[axis] = size_t(span / 2 + 1);
@@ -729,7 +729,7 @@ void build_legacy_flux_descriptors(fields &f, std::vector<LegacyFluxDescriptor> 
           term.phase_real = product_phase.real();
           term.phase_imag = product_phase.imag();
           for (int axis = 0; axis < 3; ++axis) {
-            const direction d = fc.gv.yucky_direction(axis);
+            const direction d = fc.gv.nested_loop_direction(axis);
             term.boundary_weights[axis][0] = region.weights.s0.in_direction(d);
             term.boundary_weights[axis][1] = region.weights.s1.in_direction(d);
             term.boundary_weights[axis][2] = region.weights.e0.in_direction(d);

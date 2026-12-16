@@ -2163,9 +2163,9 @@ std::shared_ptr<const void> capture_material_ir(const structure &s,
     FOR_COMPONENTS(c) if (gv.has_field(c))
       chunk.component_bits |= uint64_t(1) << int(c);
     for (int axis = 0; axis < 3; ++axis) {
-      const direction d = gv.yucky_direction(axis);
-      chunk.little_corner[axis] = gv.little_corner().yucky_val(axis);
-      chunk.big_corner[axis] = gv.big_corner().yucky_val(axis);
+      const direction d = gv.nested_loop_direction(axis);
+      chunk.little_corner[axis] = gv.little_corner().nested_loop_val(axis);
+      chunk.big_corner[axis] = gv.big_corner().nested_loop_val(axis);
       const int64_t doubled_extent = int64_t(chunk.big_corner[axis]) -
                                      int64_t(chunk.little_corner[axis]);
       if (doubled_extent < 0 || doubled_extent % 2 ||
@@ -2362,7 +2362,7 @@ std::shared_ptr<const void> capture_material_ir(const structure &s,
       row.strides[axis] = c == NO_COMPONENT ? (axis == 0 ? 1 : 0)
                                              : chunk.strides[axis];
       row.stagger[axis] = c == NO_COMPONENT ? 0 : shift.in_direction(
-          s.chunks[chunk.chunk]->gv.yucky_direction(axis));
+          s.chunks[chunk.chunk]->gv.nested_loop_direction(axis));
     }
     ir->topology.push_back(row);
   };

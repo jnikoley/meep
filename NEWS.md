@@ -1,5 +1,62 @@
 # Meep Release Notes
 
+## Meep 1.36.0
+
+11/19/2026
+
+* Removed GNU Scientific Library (GSL) as an optional dependency ([#3368]).
+
+* Added a warning for materials with non--positive-definite permittivity, permeability, and conductivity ([#3367]).
+
+* Additional documentation ([#3371]).
+
+## Meep 1.35.1
+
+11/6/2026
+
+* Added support for list of termination criteria to `until` and `until_after_sources` arguments of `run` function ([#3336]).
+
+* Added `eps_parameters` dictionary with `frequency` key for dispersive materials to `plot3D` ([#3342]).
+
+* Added PyPI wheels for package `pymeep` ([#3312]).
+
+* Bug fix in `gaussianbeam::get_fields` ([#3353]).
+
+* Bug fix in `fields::phase_material` involving multithreading ([#3351]).
+
+* Bug fix in `epsilon_input_file` and `epsilon_material_grid` involving multithreading ([#3358]).
+
+* Bug fix to remaining-time estimates for subpixel averaging ([#3364]).
+
+* Bug fix for subnormal-flushing with multi-threading ([#3361]).
+
+* More error-checking for `kz_2d` argument ([#3363)]).
+
+* Various minor code cleanup and additional documentation ([#3329], [#3335], [#3340], [#3341], [#3344], [#3359])
+
+## Meep 1.35.0
+
+10/9/2026
+
+* Added `plot1D` and `plot3D` visualization routines ([#3271], [#3310]).
+
+* Multi-threading optimization for near-to-far field transformation ([#3251]).
+
+* Added `dt` option for `fourier_transform` member function of `GaussianSource` ([#3273]).
+
+* Bug fix in adjoint gradient of adjoint solver for parallel simulations ([#3274]).
+
+* Bug fix in subpixel smoothing of `MaterialGrid` in 3D ([#3263]).
+
+* Bug fixes to array-slicing routines and new `ArrayMetadata` and `SliceDimension` classes
+  for array-slice metadata ([#3320]).
+
+* Improvements to CI on GitHub ([#3254], [#3309], [#3314], [#3322]).
+
+* Code cleanup and new materials for materials library ([#3252], [#3257]).
+
+* Various minor code cleanup and additional documentation ([#3253], [#3255], [#3269], [#3270], [#3289], [#3303], [#3305], [#3316], [#3319], [#3323], [#3324]).
+
 ## Meep 1.34.0
 
 7/9/2026
@@ -1364,3 +1421,44 @@ Meep 1.0.1
 [#3240]: https://github.com/NanoComp/meep/issues/3240
 [#3245]: https://github.com/NanoComp/meep/issues/3245
 [#3246]: https://github.com/NanoComp/meep/issues/3246
+[#3251]: https://github.com/NanoComp/meep/issues/3251
+[#3252]: https://github.com/NanoComp/meep/issues/3252
+[#3253]: https://github.com/NanoComp/meep/issues/3253
+[#3254]: https://github.com/NanoComp/meep/issues/3254
+[#3255]: https://github.com/NanoComp/meep/issues/3255
+[#3257]: https://github.com/NanoComp/meep/issues/3257
+[#3263]: https://github.com/NanoComp/meep/issues/3263
+[#3269]: https://github.com/NanoComp/meep/issues/3269
+[#3270]: https://github.com/NanoComp/meep/issues/3270
+[#3271]: https://github.com/NanoComp/meep/issues/3271
+[#3273]: https://github.com/NanoComp/meep/issues/3273
+[#3274]: https://github.com/NanoComp/meep/issues/3274
+[#3289]: https://github.com/NanoComp/meep/issues/3289
+[#3303]: https://github.com/NanoComp/meep/issues/3303
+[#3305]: https://github.com/NanoComp/meep/issues/3305
+[#3309]: https://github.com/NanoComp/meep/issues/3309
+[#3310]: https://github.com/NanoComp/meep/issues/3310
+[#3312]: https://github.com/NanoComp/meep/issues/3312
+[#3314]: https://github.com/NanoComp/meep/issues/3314
+[#3316]: https://github.com/NanoComp/meep/issues/3316
+[#3319]: https://github.com/NanoComp/meep/issues/3319
+[#3320]: https://github.com/NanoComp/meep/issues/3320
+[#3322]: https://github.com/NanoComp/meep/issues/3322
+[#3323]: https://github.com/NanoComp/meep/issues/3323
+[#3324]: https://github.com/NanoComp/meep/issues/3324
+[#3329]: https://github.com/NanoComp/meep/issues/3329
+[#3335]: https://github.com/NanoComp/meep/issues/3335
+[#3336]: https://github.com/NanoComp/meep/issues/3336
+[#3340]: https://github.com/NanoComp/meep/issues/3340
+[#3341]: https://github.com/NanoComp/meep/issues/3341
+[#3342]: https://github.com/NanoComp/meep/issues/3342
+[#3344]: https://github.com/NanoComp/meep/issues/3344
+[#3351]: https://github.com/NanoComp/meep/issues/3351
+[#3353]: https://github.com/NanoComp/meep/issues/3353
+[#3358]: https://github.com/NanoComp/meep/issues/3358
+[#3359]: https://github.com/NanoComp/meep/issues/3359
+[#3361]: https://github.com/NanoComp/meep/issues/3361
+[#3364]: https://github.com/NanoComp/meep/issues/3364
+[#3367]: https://github.com/NanoComp/meep/issues/3367
+[#3368]: https://github.com/NanoComp/meep/issues/3368
+[#3371]: https://github.com/NanoComp/meep/issues/3371

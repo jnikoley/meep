@@ -109,9 +109,9 @@ uint64_t material_phase_target_signature(const fields &f) {
     target_fingerprint_mix(sig, uint64_t(target->gv.dim));
     target_fingerprint_mix(sig, uint64_t(target->gv.ntot()));
     for (int axis = 0; axis < 3; ++axis) {
-      target_fingerprint_mix(sig, uint64_t(target->gv.yucky_direction(axis)));
-      target_fingerprint_mix(sig, uint64_t(target->gv.little_corner().yucky_val(axis)));
-      target_fingerprint_mix(sig, uint64_t(target->gv.big_corner().yucky_val(axis)));
+      target_fingerprint_mix(sig, uint64_t(target->gv.nested_loop_direction(axis)));
+      target_fingerprint_mix(sig, uint64_t(target->gv.little_corner().nested_loop_val(axis)));
+      target_fingerprint_mix(sig, uint64_t(target->gv.big_corner().nested_loop_val(axis)));
     }
     FOR_COMPONENTS(c) for (int d = 0; d < 5; ++d) {
       const bool has_chi = target->chi1inv[c][d] != NULL;
@@ -140,10 +140,10 @@ UpdateRegion make_region(const grid_volume &gv, int chunk, component c, int cmp,
   r.end = end;
   r.base = 0;
   for (int axis = 0; axis < 3; ++axis) {
-    const direction d = gv.yucky_direction(axis);
-    r.counts[axis] = size_t((end.yucky_val(axis) - begin.yucky_val(axis)) / 2 + 1);
+    const direction d = gv.nested_loop_direction(axis);
+    r.counts[axis] = size_t((end.nested_loop_val(axis) - begin.nested_loop_val(axis)) / 2 + 1);
     r.strides[axis] = gv.stride(d);
-    r.base += size_t((begin.yucky_val(axis) - gv.little_corner().yucky_val(axis)) / 2) *
+    r.base += size_t((begin.nested_loop_val(axis) - gv.little_corner().nested_loop_val(axis)) / 2) *
               size_t(r.strides[axis]);
   }
   r.variant_key = 0;
@@ -167,7 +167,7 @@ PmlProfile make_pml_profile(fields &f, const fields_chunk &fc, int chunk, direct
   p.siginv = find_array(f, chunk, array_kind::pml_siginv, -1, -1, int(d));
   p.base = begin.in_direction(d) - fc.gv.little_corner().in_direction(d);
   for (int axis = 0; axis < 3; ++axis)
-    p.strides[axis] = fc.gv.yucky_direction(axis) == d ? 2 : 0;
+    p.strides[axis] = fc.gv.nested_loop_direction(axis) == d ? 2 : 0;
   return p;
 }
 
@@ -905,8 +905,8 @@ bool same_region(const UpdateRegion &a, const UpdateRegion &b) {
       a.variant_key != b.variant_key)
     return false;
   for (int axis = 0; axis < 3; ++axis)
-    if (a.begin.yucky_val(axis) != b.begin.yucky_val(axis) ||
-        a.end.yucky_val(axis) != b.end.yucky_val(axis) || a.counts[axis] != b.counts[axis] ||
+    if (a.begin.nested_loop_val(axis) != b.begin.nested_loop_val(axis) ||
+        a.end.nested_loop_val(axis) != b.end.nested_loop_val(axis) || a.counts[axis] != b.counts[axis] ||
         a.strides[axis] != b.strides[axis])
       return false;
   return true;
@@ -977,11 +977,11 @@ uint64_t coordinate_fingerprint(const fields &f) {
     target_fingerprint_mix(sig, uint64_t(fc.gv.dim));
     target_fingerprint_mix(sig, uint64_t(fc.gv.ntot()));
     for (int axis = 0; axis < 3; ++axis) {
-      target_fingerprint_mix(sig, uint64_t(fc.gv.yucky_direction(axis)));
-      target_fingerprint_mix(sig, uint64_t(fc.gv.little_corner().yucky_val(axis)));
-      target_fingerprint_mix(sig, uint64_t(fc.gv.big_corner().yucky_val(axis)));
+      target_fingerprint_mix(sig, uint64_t(fc.gv.nested_loop_direction(axis)));
+      target_fingerprint_mix(sig, uint64_t(fc.gv.little_corner().nested_loop_val(axis)));
+      target_fingerprint_mix(sig, uint64_t(fc.gv.big_corner().nested_loop_val(axis)));
       target_fingerprint_mix(sig,
-                             uint64_t(fc.gv.stride(fc.gv.yucky_direction(axis))));
+                             uint64_t(fc.gv.stride(fc.gv.nested_loop_direction(axis))));
     }
     fingerprint_double(sig, fc.gv.origin_r());
     target_fingerprint_mix(sig, uint64_t(fc.zero_fields_near_cylorigin));
@@ -1008,8 +1008,8 @@ uint64_t cw_layout_signature(const CwStateLayout &layout) {
     target_fingerprint_mix(sig, uint64_t(row.owned_region.c));
     target_fingerprint_mix(sig, uint64_t(row.owned_region.cmp));
     for (int axis = 0; axis < 3; ++axis) {
-      target_fingerprint_mix(sig, uint64_t(row.owned_region.begin.yucky_val(axis)));
-      target_fingerprint_mix(sig, uint64_t(row.owned_region.end.yucky_val(axis)));
+      target_fingerprint_mix(sig, uint64_t(row.owned_region.begin.nested_loop_val(axis)));
+      target_fingerprint_mix(sig, uint64_t(row.owned_region.end.nested_loop_val(axis)));
     }
     target_fingerprint_mix(sig, uint64_t(row.owned_region.base));
     for (int axis = 0; axis < 3; ++axis) {
@@ -1676,8 +1676,8 @@ private:
     mix(sig, uint64_t(r.c));
     mix(sig, uint64_t(r.cmp));
     for (int i = 0; i < 3; ++i) {
-      mix(sig, uint64_t(r.begin.yucky_val(i)));
-      mix(sig, uint64_t(r.end.yucky_val(i)));
+      mix(sig, uint64_t(r.begin.nested_loop_val(i)));
+      mix(sig, uint64_t(r.end.nested_loop_val(i)));
     }
     mix(sig, uint64_t(r.base));
     for (int i = 0; i < 3; ++i) {
@@ -1983,9 +1983,9 @@ private:
     hash_id(sig, d.h_real);
     hash_id(sig, d.h_imag);
     for (int i = 0; i < 3; ++i) {
-      mix(sig, uint64_t(d.begin.yucky_val(i)));
-      mix(sig, uint64_t(d.end.yucky_val(i)));
-      mix(sig, uint64_t(d.lattice_shift.yucky_val(i)));
+      mix(sig, uint64_t(d.begin.nested_loop_val(i)));
+      mix(sig, uint64_t(d.end.nested_loop_val(i)));
+      mix(sig, uint64_t(d.lattice_shift.nested_loop_val(i)));
     }
     mix(sig, uint64_t(d.symmetry_index));
     mix(sig, uint64_t(d.base));

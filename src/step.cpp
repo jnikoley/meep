@@ -485,7 +485,7 @@ const StepPlan &fields::step_plan_for(StepProgram program) {
 bool fields::phase_material_mix() {
   bool changed = false;
   if (!is_phasing()) return false;
-  CHUNK_OPENMP
+  CHUNK_OPENMP_REDUCTION_OR(changed)
   for (int i = 0; i < num_chunks; i++)
     if (chunks[i]->is_mine()) {
       chunks[i]->phase_material(phasein_time);

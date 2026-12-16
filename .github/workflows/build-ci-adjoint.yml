@@ -27,7 +27,7 @@ jobs:
     - name: Install pre-compiled dependencies
       run: |
         sudo apt-get -y update
-        sudo apt-get -y install autoconf automake libfftw3-dev libgsl-dev liblapack-dev guile-3.0-dev libpng-dev libtool swig libhdf5-serial-dev ccache
+        sudo apt-get -y install autoconf automake libfftw3-dev liblapack-dev guile-3.0-dev libpng-dev libtool swig libhdf5-serial-dev ccache
 
     - name: Checkout libctl repository
       uses: actions/checkout@v7
@@ -98,9 +98,6 @@ jobs:
 
     - name: Install Python dependencies
       run: pip install -r python/requirements.txt
-
-    - name: Install nlopt
-      run: pip install nlopt
 
     - name: Run autoreconf
       run: |
