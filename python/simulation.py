@@ -1347,6 +1347,7 @@ class Simulation:
         split_chunks_evenly: bool = True,
         chunk_layout=None,
         collect_stats: bool = False,
+        plasma_media: Optional[list] = None,
     ):
         """
         All `Simulation` attributes are described in further detail below. In brackets
@@ -1554,6 +1555,14 @@ class Simulation:
           that are specified by geometric objects. You should list any materials other
           than scalar dielectrics that are returned by `material_function` here.
 
+        + **`plasma_media` [ list of `PlasmaMedium` ]** — Gyrotropic plasmas defined by
+          smooth fields (density, magnetic field, ...) and a closure, evaluated at every
+          Yee point instead of meshed as geometric objects. Each becomes one
+          per-point gyrotropic susceptibility (bias vector and damping along/across it
+          vary point by point), added after the geometry's materials. See
+          `meep.plasma_medium`. CPU stepping only for now: a GPU backend treats it as
+          a host-custom susceptibility.
+
         + **`chunk_layout` [ `string` or `Simulation` instance or `BinaryPartition` class ]** —
           This will cause the `Simulation` to use the chunk layout described by either
           (1) an `.h5` file (created using `Simulation.dump_chunk_layout`), (2) another
@@ -1606,6 +1615,7 @@ class Simulation:
         self.loop_tile_base_eh = loop_tile_base_eh
         self.ensure_periodicity = ensure_periodicity
         self.extra_materials = extra_materials if extra_materials else []
+        self.plasma_media = list(plasma_media) if plasma_media else []
         self.default_material = default_material
         self.epsilon_input_file = epsilon_input_file
         self.num_chunks = (
@@ -2316,6 +2326,7 @@ class Simulation:
             False,
             None,
         )
+        self._add_plasma_media()
 
         if self._output_stats is not None:
             sys.exit(0)
@@ -2435,6 +2446,17 @@ class Simulation:
     def get_estimated_costs(self):
         return [self.structure.estimated_cost(i) for i in range(mp.count_processors())]
 
+    def _add_plasma_media(self):
+        """Add the `plasma_media` to the structure.  `_set_materials` removes
+        every susceptibility and re-adds the geometry's, so this follows each
+        call to it."""
+        for medium in self.plasma_media:
+            if self.is_cylindrical:
+                raise ValueError("plasma_media require Cartesian coordinates")
+            medium.add_to_structure(
+                self.structure, resolution=self.resolution, dimensions=self.dimensions
+            )
+
     def set_materials(
         self, geometry: list[GeometricObject] = None, default_material: Medium = None
     ):
@@ -2503,6 +2525,7 @@ class Simulation:
             False,
             None,
         )
+        self._add_plasma_media()
         if self.fields is not None:
             mp._bind_material_recipe(self.fields, self.structure, self.geps)
 

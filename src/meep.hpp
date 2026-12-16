@@ -398,6 +398,108 @@ protected:
   gyrotropy_model model;
 };
 
+/* Rows of per-point coefficients carried by gyrotropic_field_susceptibility,
+   beside sigma.  The bias is the precession vector b (|b| = f_c, MEEP frequency
+   units, the same meaning as gyrotropic_susceptibility's bias); the two damping
+   rates are along and across b, in the same units as gyrotropic gamma. */
+enum gyrotropic_field_row {
+  GYRO_FIELD_BX = 0,
+  GYRO_FIELD_BY = 1,
+  GYRO_FIELD_BZ = 2,
+  GYRO_FIELD_GAMMA_PERP = 3,
+  GYRO_FIELD_GAMMA_PAR = 4,
+  GYRO_FIELD_NUM_ROWS = 5
+};
+
+/* Vectorized source of per-point gyrotropic coefficients, called while a
+   structure is built (structure::add_gyrotropic_field_susceptibility).  One call
+   covers a batch of Yee points of one component of one owned chunk.
+
+   xyz:   n points, interleaved (x, y, z), in lattice units; coordinates a
+          dimension does not have are 0.
+   sigma: out, n values (the diagonal sigma at each point; 0 = no medium).
+   rows:  out, GYRO_FIELD_NUM_ROWS * n values, row-major: row k of point j is
+          rows[k * n + j], k as in gyrotropic_field_row.
+   Both outputs arrive zeroed.  Rows where sigma == 0 are ignored. */
+class gyrotropic_coefficient_function {
+public:
+  virtual ~gyrotropic_coefficient_function() {}
+  virtual void eval(component c, size_t n, const double *xyz, double *sigma, double *rows) = 0;
+  /* Optional axis-aligned bound of the medium: points outside it get sigma = 0
+     without a call, and chunks that miss it are skipped.  Return false (the
+     default) for "unbounded". */
+  virtual bool bounds(double lo[3], double hi[3]) const {
+    (void)lo;
+    (void)hi;
+    return false;
+  }
+};
+
+/* A gyrotropic Drude/Lorentzian medium whose bias vector and damping are
+   per-point arrays instead of per-object scalars, with separate damping along
+   (gamma_par) and across (gamma_perp) the local bias:
+
+     d^2P/dt^2 + 2pi Gamma dP/dt - 2pi g dP/dt [+ (2pi omega_0)^2 P] = (2pi omega_0)^2 sigma W,
+     Gamma = gamma_perp I + (gamma_par - gamma_perp) b b^T / |b|^2,   g_ij = eps_ijk b_k,
+
+   i.e. gyrotropic_susceptibility's equation with b, gamma -> b(x), Gamma(x).
+   With gamma_par == gamma_perp and a uniform b it is gyrotropic_susceptibility
+   (same discretization, same internal data), so one object replaces any number
+   of piecewise-constant gyrotropic media.  The rows live beside sigma and are
+   filled by a gyrotropic_coefficient_function, so the object never enters the
+   parameter-keyed de-duplication of the geometry layer.  Where b = 0 the
+   damping is gamma_perp in every direction.
+
+   Only GYROTROPIC_DRUDE and GYROTROPIC_LORENTZIAN are supported; omega_0 stays
+   a per-object scalar (for a Drude plasma only sigma * omega_0^2 = f_p^2
+   enters the update).  Derived from gyrotropic_susceptibility for its internal
+   data (P and P_prev at all three components of each driving position); the
+   backends classify by exact type, so this is a distinct kind. */
+class gyrotropic_field_susceptibility : public gyrotropic_susceptibility {
+public:
+  gyrotropic_field_susceptibility(realnum omega_0 = 1.0,
+                                  gyrotropy_model model = GYROTROPIC_DRUDE);
+  gyrotropic_field_susceptibility(const gyrotropic_field_susceptibility &s);
+  virtual ~gyrotropic_field_susceptibility();
+  virtual susceptibility *clone() const { return new gyrotropic_field_susceptibility(*this); }
+
+  /* The internal data is gyrotropic_susceptibility's (P and P_prev), followed
+     by a copy of the coefficient rows of every component that needs P, which
+     internal_layout publishes so a resident backend holds them as
+     polarization rows.  init_internal_data refreshes the copy from coef; the
+     host update_P reads coef itself. */
+  virtual void *new_internal_data(realnum *W[NUM_FIELD_COMPONENTS][2], const grid_volume &gv) const;
+  virtual void init_internal_data(realnum *W[NUM_FIELD_COMPONENTS][2], realnum dt,
+                                  const grid_volume &gv, void *data) const;
+  virtual void *copy_internal_data(void *data) const;
+  virtual bool internal_layout(std::vector<InternalArrayLayout> &out, const grid_volume &gv,
+                               void *P_internal_data) const;
+
+  virtual void update_P(realnum *W[NUM_FIELD_COMPONENTS][2],
+                        realnum *W_prev[NUM_FIELD_COMPONENTS][2], realnum dt, const grid_volume &gv,
+                        void *P_internal_data) const;
+
+  virtual void dump_params(h5file *h5f, size_t *start);
+  virtual int get_num_params() { return GYRO_FIELD_DUMP_PARAMS; }
+
+  gyrotropy_model get_model() const { return model; }
+  realnum get_omega_0() const { return omega_0; }
+  // Free the sigma and coefficient rows of component c, or of all components.
+  void clear_rows(component c);
+  void clear_rows();
+
+  /* coef[c][k]: row k (gyrotropic_field_row) on component c's Yee grid, ntot
+     values, allocated exactly where sigma[c][component_direction(c)] is. */
+  realnum *coef[NUM_FIELD_COMPONENTS][GYRO_FIELD_NUM_ROWS];
+
+  /* Leading value of dump_params (number of parameters that follow it): one
+     not used by any other susceptibility, so a structure file identifies it. */
+  enum { GYRO_FIELD_DUMP_PARAMS = 3 };
+
+protected:
+  friend class susceptibility_descriptor_builder;
+};
+
 class multilevel_susceptibility : public susceptibility {
 public:
   multilevel_susceptibility() : L(0), T(0), Gamma(0), N0(0), alpha(0), omega(0), gamma(0) {}
@@ -726,6 +828,8 @@ public:
   bool has_nonlinearities() const;
 
   void add_susceptibility(material_function &sigma, field_type ft, const susceptibility &sus);
+  void add_gyrotropic_field_susceptibility(gyrotropic_coefficient_function &f, field_type ft,
+                                           const gyrotropic_field_susceptibility &sus);
 
   void mix_with(const structure_chunk *, double);
 
@@ -964,6 +1068,10 @@ public:
 
   void add_susceptibility(double sigma(const vec &), field_type c, const susceptibility &sus);
   void add_susceptibility(material_function &sigma, field_type c, const susceptibility &sus);
+  /* Add one gyrotropic_field_susceptibility whose sigma and coefficient rows
+     come from f, evaluated at every Yee point of each owned chunk. */
+  void add_gyrotropic_field_susceptibility(gyrotropic_coefficient_function &f, field_type ft,
+                                           const gyrotropic_field_susceptibility &sus);
   void remove_susceptibilities();
 
   void set_output_directory(const char *name);

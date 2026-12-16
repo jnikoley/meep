@@ -91,6 +91,7 @@ TESTS =                                        \
     $(TEST_DIR)/test_oblique_source.py         \
     $(TEST_DIR)/test_pml_cyl.py                \
     $(TEST_DIR)/test_physical.py               \
+    $(TEST_DIR)/test_plasma_medium.py          \
     $(TEST_DIR)/test_planewave_1D.py           \
     $(TEST_DIR)/test_prism.py                  \
     $(TEST_DIR)/test_pw_source.py              \
@@ -423,6 +424,7 @@ HL_IFACE =                  \
     $(srcdir)/timing_measurements.py       \
     $(srcdir)/visualization.py  \
     $(srcdir)/materials.py  \
+    $(srcdir)/plasma_medium.py  \
     $(srcdir)/verbosity_mgr.py
 
 pkgpython_PYTHON = __init__.py $(HL_IFACE)

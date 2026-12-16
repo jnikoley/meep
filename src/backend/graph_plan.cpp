@@ -823,6 +823,7 @@ void validate_subordinate_spans(const StepPlan &plan) {
   for (const PolarizationUpdate &update : plan.polarization_updates)
     if (update.kind != PolarizationUpdateKind::lorentzian &&
         update.kind != PolarizationUpdateKind::gyrotropic &&
+        update.kind != PolarizationUpdateKind::gyrotropic_field &&
         update.kind != PolarizationUpdateKind::noisy_add)
       throw std::invalid_argument("graph polarization update kind is invalid");
   for (const PolarizationUpdateGroup &group : plan.polarization_groups) {

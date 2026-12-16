@@ -178,7 +178,15 @@ struct LegacyFluxDescriptor {
 
 /* --- Susceptibilities ----------------------------------------------------- */
 
-enum class SusceptibilityKind { lorentzian, noisy_lorentzian, gyrotropic, multilevel, host_custom };
+/* Values are hashed into checkpoint chain signatures: append, never reorder. */
+enum class SusceptibilityKind {
+  lorentzian,
+  noisy_lorentzian,
+  gyrotropic,
+  multilevel,
+  host_custom,
+  gyrotropic_field // per-point bias and damping (gyrotropic_field_susceptibility)
+};
 
 const char *susceptibility_kind_name(SusceptibilityKind k);
 /* Exact dynamic-type classification shared by descriptor construction and the
@@ -223,6 +231,10 @@ struct GyrotropicStateArrays {
   int cmp;
   ArrayId p[3];
   ArrayId p_prev[3];
+  /* gyrotropic_field only (else invalid): the published coefficient rows of
+     component c, indexed by gyrotropic_field_row (Cartesian b, gamma_perp,
+     gamma_par); both cmps of c share them. */
+  ArrayId coef[GYRO_FIELD_NUM_ROWS];
   size_t elements;
 };
 

@@ -399,7 +399,12 @@ enum PolarizationVariant : uint32_t {
   polarization_drude = 1u << 2
 };
 
-enum class PolarizationUpdateKind : uint32_t { lorentzian = 0, gyrotropic = 1, noisy_add = 2 };
+enum class PolarizationUpdateKind : uint32_t {
+  lorentzian = 0,
+  gyrotropic = 1,
+  noisy_add = 2,
+  gyrotropic_field = 3 // gyrotropic with per-point bias and damping rows (gyro_coef)
+};
 
 struct PolarizationUpdate {
   PolarizationUpdateKind kind;
@@ -429,6 +434,12 @@ struct PolarizationUpdate {
   double dt;
   double noise_amplitude;
   uint32_t noise_algorithm_version;
+  /* gyrotropic_field only, else invalid: the bias rows along the update's
+     local axes (d0, d1, d2) = (component direction and its two cyclic
+     successors), then gamma_perp and gamma_par. Read-only. */
+  ArrayId gyro_coef[GYRO_FIELD_NUM_ROWS] = {{invalid_array_value}, {invalid_array_value},
+                                            {invalid_array_value}, {invalid_array_value},
+                                            {invalid_array_value}};
 };
 
 bool operator==(const PolarizationUpdate &a, const PolarizationUpdate &b);

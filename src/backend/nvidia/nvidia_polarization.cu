@@ -197,6 +197,63 @@ __global__ void gyrotropic_update_kernel(gyrotropic_update_launch update, size_t
           T(update.inverse[2][2]) * r2;
 }
 
+/* Port of gyrotropic_field_susceptibility::update_P's loop body, in the same
+   operation order.  M P+ = r with M = (I + pi dt Gamma) - pi dt g, inverted in
+   closed form by splitting along and across the local bias q. */
+template <typename T>
+__global__ void gyrotropic_field_update_kernel(gyrotropic_field_update_launch update,
+                                               size_t points) {
+  const size_t linear = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (linear >= points) return;
+  const ptrdiff_t i = region_index(update.region, linear);
+  T *p0 = static_cast<T *>(update.p[0]);
+  T *p1 = static_cast<T *>(update.p[1]);
+  T *p2 = static_cast<T *>(update.p[2]);
+  T *pp0 = static_cast<T *>(update.p_prev[0]);
+  T *pp1 = static_cast<T *>(update.p_prev[1]);
+  T *pp2 = static_cast<T *>(update.p_prev[2]);
+  const T *w0 = static_cast<const T *>(update.w[0]);
+  const T *w1 = static_cast<const T *>(update.w[1]);
+  const T *w2 = static_cast<const T *>(update.w[2]);
+  const T q0 = static_cast<const T *>(update.coef[0])[i];
+  const T q1 = static_cast<const T *>(update.coef[1])[i];
+  const T q2 = static_cast<const T *>(update.coef[2])[i];
+  const T ga = static_cast<const T *>(update.coef[3])[i];
+  const T gb = static_cast<const T *>(update.coef[4])[i];
+  const T pt = T(update.pt);
+  const T diag = T(update.diagonal);
+  const T q2sum = q0 * q0 + q1 * q1 + q2 * q2;
+  const T P0 = p0[i], P1 = p1[i], P2 = p2[i];
+  const T Q0 = pp0[i], Q1 = pp1[i], Q2 = pp2[i];
+
+  // Gamma P- = gamma_perp P- + (gamma_par - gamma_perp) q (q.P-) / |q|^2
+  const T qdotQ = q0 * Q0 + q1 * Q1 + q2 * Q2;
+  const T dg = q2sum > T(0) ? (gb - ga) * qdotQ / q2sum : T(0);
+  const T G0 = ga * Q0 + dg * q0;
+  const T G1 = ga * Q1 + dg * q1;
+  const T G2 = ga * Q2 + dg * q2;
+
+  const T sw = T(update.omega0dtsqr) * static_cast<const T *>(update.sigma)[i];
+  const T r0 = diag * P0 - Q0 + pt * G0 - pt * (Q1 * q2 - Q2 * q1) + sw * w0[i];
+  const T r1 = diag * P1 - Q1 + pt * G1 - pt * (Q2 * q0 - Q0 * q2) +
+               (w1 ? sw * T(centered_value(w1, i, update.primary_stride, update.cross_stride1))
+                   : T(0));
+  const T r2 = diag * P2 - Q2 + pt * G2 - pt * (Q0 * q1 - Q1 * q0) +
+               (w2 ? sw * T(centered_value(w2, i, update.primary_stride, update.cross_stride2))
+                   : T(0));
+
+  const T sp = T(1) + pt * ga, sa = T(1) + pt * gb;
+  const T inv_den = T(1) / (sp * sp + pt * pt * q2sum);
+  const T qdotr = q0 * r0 + q1 * r1 + q2 * r2;
+  const T par = q2sum > T(0) ? (T(1) / sa - sp * inv_den) * qdotr / q2sum : T(0);
+  pp0[i] = P0;
+  pp1[i] = P1;
+  pp2[i] = P2;
+  p0[i] = inv_den * (sp * r0 + pt * (r1 * q2 - r2 * q1)) + par * q0;
+  p1[i] = inv_den * (sp * r1 + pt * (r2 * q0 - r0 * q2)) + par * q1;
+  p2[i] = inv_den * (sp * r2 + pt * (r0 * q1 - r1 * q0)) + par * q2;
+}
+
 template <typename T>
 __global__ void polarization_subtract_kernel(polarization_subtract_launch update) {
   const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -266,6 +323,18 @@ void launch_gyrotropic_t(const gyrotropic_update_launch &update,
       <<<blocks, threads, 0, static_cast<cudaStream_t>(execution_stream.opaque_handle())>>>(
           update, points);
   check_cuda(cudaPeekAtLastError(), "launch NVIDIA gyrotropic update");
+}
+
+template <typename T>
+void launch_gyrotropic_field_t(const gyrotropic_field_update_launch &update,
+                               const stream &execution_stream) {
+  const size_t points = checked_points(update.region);
+  unsigned int blocks = 0, threads = 0;
+  launch_geometry(points, blocks, threads);
+  gyrotropic_field_update_kernel<T>
+      <<<blocks, threads, 0, static_cast<cudaStream_t>(execution_stream.opaque_handle())>>>(
+          update, points);
+  check_cuda(cudaPeekAtLastError(), "launch NVIDIA gyrotropic_field update");
 }
 
 template <typename T>
@@ -373,6 +442,30 @@ void launch_gyrotropic_update(const gyrotropic_update_launch &update,
 #undef DISPATCH_GYRO
 }
 
+void launch_gyrotropic_field_update(const gyrotropic_field_update_launch &update,
+                                    const stream &execution_stream) {
+  const void *state[6] = {update.p[0],      update.p_prev[0], update.p[1],
+                          update.p_prev[1], update.p[2],      update.p_prev[2]};
+  for (int i = 0; i < 6; ++i) {
+    if (!state[i])
+      throw std::invalid_argument("NVIDIA gyrotropic_field update has incomplete state");
+    for (int j = i + 1; j < 6; ++j)
+      if (state[i] == state[j])
+        throw std::invalid_argument("NVIDIA gyrotropic_field state arrays alias");
+  }
+  if (!update.w[0] || !update.sigma)
+    throw std::invalid_argument("NVIDIA gyrotropic_field update has incomplete operands");
+  for (int k = 0; k < 5; ++k)
+    if (!update.coef[k])
+      throw std::invalid_argument("NVIDIA gyrotropic_field update has incomplete coefficients");
+  if (update.precision == scalar_precision::f32)
+    launch_gyrotropic_field_t<float>(update, execution_stream);
+  else if (update.precision == scalar_precision::f64)
+    launch_gyrotropic_field_t<double>(update, execution_stream);
+  else
+    throw std::invalid_argument("NVIDIA gyrotropic_field update has invalid precision");
+}
+
 void launch_polarization_update(const compiled_polarization_update &update,
                                 const noisy_seed_block *seed, uint64_t timestep,
                                 const stream &execution_stream) {
@@ -382,6 +475,9 @@ void launch_polarization_update(const compiled_polarization_update &update,
       break;
     case compiled_polarization_update::kind_type::gyrotropic:
       launch_gyrotropic_update(update.gyrotropic, execution_stream);
+      break;
+    case compiled_polarization_update::kind_type::gyrotropic_field:
+      launch_gyrotropic_field_update(update.gyrotropic_field, execution_stream);
       break;
     case compiled_polarization_update::kind_type::noisy_add:
       if (!seed)

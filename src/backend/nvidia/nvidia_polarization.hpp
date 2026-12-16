@@ -56,6 +56,25 @@ struct gyrotropic_update_launch {
   scalar_precision precision;
 };
 
+/* gyrotropic_field_susceptibility (Drude or Lorentzian): the gyrotropic
+   recurrence with the bias and the damping tensor read per point.  coef holds
+   the bias along the local axes (d0, d1, d2), then gamma_perp and gamma_par. */
+struct gyrotropic_field_update_launch {
+  flat_region region;
+  void *p[3];
+  void *p_prev[3];
+  const void *w[3];
+  const void *sigma;
+  const void *coef[5];
+  ptrdiff_t primary_stride;
+  ptrdiff_t cross_stride1;
+  ptrdiff_t cross_stride2;
+  double omega0dtsqr; // (2 pi omega_0 dt)^2
+  double diagonal;    // 2 (Drude) or 2 - omega0dtsqr (Lorentzian)
+  double pt;          // pi dt
+  scalar_precision precision;
+};
+
 struct noisy_seed_block {
   uint32_t semantic_seed;
   uint32_t algorithm_version;
@@ -89,9 +108,10 @@ struct noisy_add_launch {
 };
 
 struct compiled_polarization_update {
-  enum class kind_type : unsigned int { lorentzian, gyrotropic, noisy_add } kind;
+  enum class kind_type : unsigned int { lorentzian, gyrotropic, noisy_add, gyrotropic_field } kind;
   polarization_update_launch lorentzian;
   gyrotropic_update_launch gyrotropic;
+  gyrotropic_field_update_launch gyrotropic_field;
   noisy_add_launch noisy;
 };
 
@@ -104,6 +124,8 @@ struct polarization_subtract_launch {
 
 void launch_polarization_update(const polarization_update_launch &update, const stream &stream);
 void launch_gyrotropic_update(const gyrotropic_update_launch &update, const stream &stream);
+void launch_gyrotropic_field_update(const gyrotropic_field_update_launch &update,
+                                    const stream &stream);
 void launch_polarization_update(const compiled_polarization_update &update,
                                 const noisy_seed_block *seed, uint64_t timestep,
                                 const stream &stream);
