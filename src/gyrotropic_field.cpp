@@ -98,6 +98,10 @@ void structure_chunk::add_gyrotropic_field_susceptibility(
             if (!std::isfinite(sj))
               meep::abort("gyrotropic_field_susceptibility: non-finite sigma at (%g, %g, %g)\n",
                           xyz[3 * j], xyz[3 * j + 1], xyz[3 * j + 2]);
+            // the off-diagonal link weights are sqrt(sigma_i sigma_n) (update_P)
+            if (sj < 0)
+              meep::abort("gyrotropic_field_susceptibility: negative sigma %g at (%g, %g, %g)\n",
+                          sj, xyz[3 * j], xyz[3 * j + 1], xyz[3 * j + 2]);
             if (sj == 0) continue;
             if (!s) {
               s = new realnum[ntot]();

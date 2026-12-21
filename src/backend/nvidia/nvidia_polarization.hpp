@@ -66,6 +66,9 @@ struct gyrotropic_field_update_launch {
   const void *w[3];
   const void *sigma;
   const void *coef[5];
+  /* sigma of the cross components at their own points (may be null: no
+     links); off-diagonal drive weights sqrt(sigma_i sigma_n), as update_P */
+  const void *link_sigma[2];
   ptrdiff_t primary_stride;
   ptrdiff_t cross_stride1;
   ptrdiff_t cross_stride2;

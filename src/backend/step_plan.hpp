@@ -440,6 +440,11 @@ struct PolarizationUpdate {
   ArrayId gyro_coef[GYRO_FIELD_NUM_ROWS] = {{invalid_array_value}, {invalid_array_value},
                                             {invalid_array_value}, {invalid_array_value},
                                             {invalid_array_value}};
+  /* gyrotropic_field only, else invalid: sigma of the cross components (d1, d2)
+     at their own points, the off-diagonal link weights sqrt(sigma_i sigma_n)
+     (gyrotropic_field_susceptibility::update_P).  Read-only; either may be
+     invalid where that component carries no sigma in the chunk (no links). */
+  ArrayId gyro_link_sigma[2] = {{invalid_array_value}, {invalid_array_value}};
 };
 
 bool operator==(const PolarizationUpdate &a, const PolarizationUpdate &b);

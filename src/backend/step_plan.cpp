@@ -248,7 +248,8 @@ bool polarization_update_aliases(const fields &f, const PolarizationUpdate &d, A
                                 d.primary_w,  d.cross_w1,     d.cross_w2,
                                 d.diagonal_sigma, d.offdiagonal_sigma1,
                                 d.offdiagonal_sigma2, d.gyro_coef[0], d.gyro_coef[1],
-                                d.gyro_coef[2], d.gyro_coef[3], d.gyro_coef[4]};
+                                d.gyro_coef[2], d.gyro_coef[3], d.gyro_coef[4],
+                                d.gyro_link_sigma[0], d.gyro_link_sigma[1]};
   for (ArrayId candidate : candidates)
     if (is_valid(candidate) &&
         canonical_array(*f.array_catalog, candidate) == protected_id)
@@ -272,6 +273,8 @@ void add_polarization_recurrence_accesses(fields &f, Operation &op,
   add_access(f, op, update.offdiagonal_sigma2, AccessMode::read);
   for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k)
     add_access(f, op, update.gyro_coef[k], AccessMode::read);
+  for (ArrayId id : update.gyro_link_sigma)
+    add_access(f, op, id, AccessMode::read);
 }
 
 } // namespace
@@ -331,7 +334,9 @@ void append_polarization_update_group_impl(fields &f, StepPlan &plan, Operation 
       coef_complete = coef_complete && is_valid(update.gyro_coef[k]);
       coef_any = coef_any || is_valid(update.gyro_coef[k]);
     }
-    if ((update.kind == PolarizationUpdateKind::gyrotropic_field ? !coef_complete : coef_any) ||
+    if ((update.kind != PolarizationUpdateKind::gyrotropic_field &&
+         (is_valid(update.gyro_link_sigma[0]) || is_valid(update.gyro_link_sigma[1]))) ||
+        (update.kind == PolarizationUpdateKind::gyrotropic_field ? !coef_complete : coef_any) ||
         (update.kind != PolarizationUpdateKind::lorentzian &&
          update.kind != PolarizationUpdateKind::gyrotropic &&
          update.kind != PolarizationUpdateKind::gyrotropic_field) ||
@@ -536,7 +541,8 @@ void append_multilevel_update_group_impl(
                                 update.offdiagonal_sigma1, update.offdiagonal_sigma2,
                                 update.gyro_coef[0],      update.gyro_coef[1],
                                 update.gyro_coef[2],      update.gyro_coef[3],
-                                update.gyro_coef[4]};
+                                update.gyro_coef[4],      update.gyro_link_sigma[0],
+                                update.gyro_link_sigma[1]};
     for (ArrayId id : read_ids)
       if (is_valid(id))
         prior_dynamic_arrays.insert(canonical_array(*f.array_catalog, id).value);
@@ -844,6 +850,8 @@ bool polarization_updates_equal(const PolarizationUpdate &a, const PolarizationU
     return false;
   for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k)
     if (a.gyro_coef[k] != b.gyro_coef[k]) return false;
+  for (int k = 0; k < 2; ++k)
+    if (a.gyro_link_sigma[k] != b.gyro_link_sigma[k]) return false;
   for (int axis = 0; axis < 3; ++axis) {
     if (a.region.counts[axis] != b.region.counts[axis] ||
         a.region.strides[axis] != b.region.strides[axis])
@@ -1873,6 +1881,8 @@ private:
     mix(sig, uint64_t(d.noise_algorithm_version));
     for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k)
       hash_id(sig, d.gyro_coef[k]);
+    for (int k = 0; k < 2; ++k)
+      hash_id(sig, d.gyro_link_sigma[k]);
   }
   static void hash_polarization_group(uint64_t &sig, const PolarizationUpdateGroup &d) {
     mix(sig, uint64_t(d.kind));
@@ -2460,6 +2470,11 @@ void StepPlanBuilder::add_polarizations(field_type ft) {
         update.gyro_coef[2] = state.coef[GYRO_FIELD_BX + (int(d2) - int(X))];
         update.gyro_coef[3] = state.coef[GYRO_FIELD_GAMMA_PERP];
         update.gyro_coef[4] = state.coef[GYRO_FIELD_GAMMA_PAR];
+        // the cross components' own sigma: the off-diagonal link weights
+        update.gyro_link_sigma[0] =
+            find_array(f_, descriptor.chunk, array_kind::sigma, int(c1), int(d1), sigma_aux);
+        update.gyro_link_sigma[1] =
+            find_array(f_, descriptor.chunk, array_kind::sigma, int(c2), int(d2), sigma_aux);
       }
       update.region = make_region(fc.gv, descriptor.chunk, state.c, state.cmp,
                                   fc.gv.little_owned_corner(state.c), fc.gv.big_corner());

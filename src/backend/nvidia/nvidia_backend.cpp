@@ -2768,6 +2768,9 @@ nvidia::gyrotropic_field_update_launch compile_gyrotropic_field_update(
   require_same_precision(state.plan_, source.cross_w2, result.precision, "gyrotropic_field W2");
   require_same_precision(state.plan_, source.diagonal_sigma, result.precision,
                          "gyrotropic_field diagonal sigma");
+  for (int k = 0; k < 2; ++k)
+    require_same_precision(state.plan_, source.gyro_link_sigma[k], result.precision,
+                           "gyrotropic_field link sigma");
   result.p[0] = device_address(state, source.p, "gyrotropic_field P0");
   result.p_prev[0] = device_address(state, source.p_prev, "gyrotropic_field P0 previous");
   result.p[1] = device_address(state, source.p_cross1, "gyrotropic_field P1");
@@ -2784,6 +2787,9 @@ nvidia::gyrotropic_field_update_launch compile_gyrotropic_field_update(
   result.sigma = device_address(state, source.diagonal_sigma, "gyrotropic_field diagonal sigma");
   for (int k = 0; k < GYRO_FIELD_NUM_ROWS; ++k)
     result.coef[k] = device_address(state, source.gyro_coef[k], "gyrotropic_field coefficient");
+  for (int k = 0; k < 2; ++k)
+    result.link_sigma[k] = optional_device_address(state, source.gyro_link_sigma[k],
+                                                   result.precision, "gyrotropic_field link sigma");
   result.primary_stride = source.primary_stride;
   result.cross_stride1 = source.cross_stride1;
   result.cross_stride2 = source.cross_stride2;
@@ -2814,6 +2820,10 @@ nvidia::gyrotropic_field_update_launch compile_gyrotropic_field_update(
     validate_shifted_index_range(state.plan_, source.cross_w1, region_min, region_max, 0,
                                  negative_cross, source.primary_stride, combined,
                                  "gyrotropic_field W1");
+    if (is_valid(source.gyro_link_sigma[0]))
+      validate_shifted_index_range(state.plan_, source.gyro_link_sigma[0], region_min, region_max,
+                                   0, negative_cross, source.primary_stride, combined,
+                                   "gyrotropic_field link sigma 1");
   }
   if (is_valid(source.cross_w2)) {
     const ptrdiff_t negative_cross = checked_negate(source.cross_stride2, "gyrotropic_field W2");
@@ -2822,6 +2832,10 @@ nvidia::gyrotropic_field_update_launch compile_gyrotropic_field_update(
     validate_shifted_index_range(state.plan_, source.cross_w2, region_min, region_max, 0,
                                  negative_cross, source.primary_stride, combined,
                                  "gyrotropic_field W2");
+    if (is_valid(source.gyro_link_sigma[1]))
+      validate_shifted_index_range(state.plan_, source.gyro_link_sigma[1], region_min, region_max,
+                                   0, negative_cross, source.primary_stride, combined,
+                                   "gyrotropic_field link sigma 2");
   }
   return result;
 }

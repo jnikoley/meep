@@ -26,6 +26,7 @@
    array.  The meep::fields class is responsible for allocating P and
    sigma and passing them to susceptibility::update_P. */
 
+#include <cmath>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -793,7 +794,32 @@ bool gyrotropic_field_susceptibility::internal_layout(std::vector<InternalArrayL
      s_perp = 1 + pi dt gamma_perp,  s_par = 1 + pi dt gamma_par,  kappa = pi dt |q|.
 
    For gamma_par == gamma_perp this is exactly gyrotropic_susceptibility's
-   precomputed inverse, and for q = 0 it is r / s_perp. */
+   precomputed inverse, and for q = 0 it is r / s_perp.
+
+   Off-diagonal drive (link weights).  The stock gyrotropic update drives the
+   cross components of P at point i with sigma_i times the 4-point average of
+   the other component's W.  The discrete susceptibility then couples
+   E_d(j) -> P_c(i) with sigma_i but E_c(i) -> P_d(j) with sigma_j: wherever
+   sigma varies the coupling is not Hermitian, and near the cyclotron resonance
+   (|chi| ~ 1/gamma) that non-reciprocal part outruns the damping and the
+   fields grow (TIER0_PLASMA_MEDIUM_NOTES.md, "Open issue: gyrotropic
+   instability at sigma gradients").  Here each of the 4 stencil neighbours n
+   is weighted by sqrt(sigma_i sigma_n) instead.  The coupling matrix is then
+   S^1/2 Y S^1/2, a congruence of the unit-sigma operator Y, so it is
+   Hermitian (lossless) and passive wherever Y is (exactly so for a uniform
+   bias).  sqrt(s s) == s in IEEE arithmetic, so a uniform region is the stock
+   update up to the order of rounding.  At a face the links to sigma = 0
+   vanish: the change is confined to the half cell either side.  The diagonal
+   drive keeps sigma_i.  Needs sigma >= 0, which the fill enforces.
+   nvidia_polarization.cu (gyrotropic_field_update_kernel) mirrors this. */
+static inline realnum gyro_link_drive(const realnum *w, const realnum *sn, realnum si, ptrdiff_t i,
+                                      ptrdiff_t sx, ptrdiff_t s) {
+  if (!sn) return 0; // the cross component has no sigma in this chunk: no links
+  return 0.25 * (std::sqrt(si * sn[i]) * w[i] + std::sqrt(si * sn[i - sx]) * w[i - sx] +
+                 std::sqrt(si * sn[i + s]) * w[i + s] +
+                 std::sqrt(si * sn[i + s - sx]) * w[i + s - sx]);
+}
+
 void gyrotropic_field_susceptibility::update_P(realnum *W[NUM_FIELD_COMPONENTS][2],
                                                realnum *W_prev[NUM_FIELD_COMPONENTS][2],
                                                realnum dt, const grid_volume &gv,
@@ -815,8 +841,11 @@ void gyrotropic_field_susceptibility::update_P(realnum *W[NUM_FIELD_COMPONENTS][
 
     const direction d1 = cycle_direction(gv.dim, d0, 1);
     const direction d2 = cycle_direction(gv.dim, d0, 2);
-    const realnum *w1 = W[direction_component(c, d1)][cmp];
-    const realnum *w2 = W[direction_component(c, d2)][cmp];
+    const component c1 = direction_component(c, d1), c2 = direction_component(c, d2);
+    const realnum *w1 = W[c1][cmp];
+    const realnum *w2 = W[c2][cmp];
+    // sigma of the cross components at their own points: the link weights
+    const realnum *sn1 = sigma[c1][d1], *sn2 = sigma[c2][d2];
     realnum *p0 = d->P[c][cmp][d0], *pp0 = d->P_prev[c][cmp][d0];
     realnum *p1 = d->P[c][cmp][d1], *pp1 = d->P_prev[c][cmp][d1];
     realnum *p2 = d->P[c][cmp][d2], *pp2 = d->P_prev[c][cmp][d2];
@@ -850,13 +879,15 @@ void gyrotropic_field_susceptibility::update_P(realnum *W[NUM_FIELD_COMPONENTS][
       const realnum G1 = ga * Q1 + dg * q1;
       const realnum G2 = ga * Q2 + dg * q2;
 
-      const realnum sw = omega0dtsqr * s[i];
-      // r = diag P - P- + pt Gamma P- - pt (P- x q) + sw W
-      const realnum r0 = diag * P0 - Q0 + pt * G0 - pt * (Q1 * q2 - Q2 * q1) + sw * w0[i];
-      const realnum r1 = diag * P1 - Q1 + pt * G1 - pt * (Q2 * q0 - Q0 * q2) +
-                         (w1 ? sw * OFFDIAGW(w1, is1, is) : 0);
-      const realnum r2 = diag * P2 - Q2 + pt * G2 - pt * (Q0 * q1 - Q1 * q0) +
-                         (w2 ? sw * OFFDIAGW(w2, is2, is) : 0);
+      const realnum si = s[i];
+      // the drive sigma W, its cross terms link-weighted
+      const realnum u1 = w1 ? gyro_link_drive(w1, sn1, si, i, is1, is) : 0;
+      const realnum u2 = w2 ? gyro_link_drive(w2, sn2, si, i, is2, is) : 0;
+      // r = diag P - P- + pt Gamma P- - pt (P- x q) + omega0dtsqr u
+      const realnum r0 =
+          diag * P0 - Q0 + pt * G0 - pt * (Q1 * q2 - Q2 * q1) + omega0dtsqr * si * w0[i];
+      const realnum r1 = diag * P1 - Q1 + pt * G1 - pt * (Q2 * q0 - Q0 * q2) + omega0dtsqr * u1;
+      const realnum r2 = diag * P2 - Q2 + pt * G2 - pt * (Q0 * q1 - Q1 * q0) + omega0dtsqr * u2;
 
       // P+ = M^-1 r
       const realnum sp = 1 + pt * ga, sa = 1 + pt * gb;
