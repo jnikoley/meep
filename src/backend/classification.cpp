@@ -979,6 +979,8 @@ void validate_material_classification_consumers(const StoragePlan &plan,
       require_live_array(plan, id, "polarization action");
     for (ArrayId id : u.gyro_coef)
       require_live_array(plan, id, "polarization coefficient action");
+    for (ArrayId id : u.gyro_link_sigma)
+      require_live_array(plan, id, "polarization link sigma action");
   }
   for (const MultilevelTransitionUpdate &u : steps.multilevel_transition_updates)
     for (ArrayId id : {u.p, u.p_prev, u.w, u.diagonal_sigma, u.populations})

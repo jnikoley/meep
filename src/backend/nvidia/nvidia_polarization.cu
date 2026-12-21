@@ -197,12 +197,31 @@ __global__ void gyrotropic_update_kernel(gyrotropic_update_launch update, size_t
           T(update.inverse[2][2]) * r2;
 }
 
-/* Port of gyrotropic_field_susceptibility::update_P's loop body, in the same
-   operation order.  M P+ = r with M = (I + pi dt Gamma) - pi dt g, inverted in
-   closed form by splitting along and across the local bias q. */
+/* gyrotropic_field_susceptibility::update_P's recurrence in increment form.
+   The CPU form is M P+ = diag P - (I - pt K) P- + d with M = I + pt K,
+   K v = Gamma v - v x q.  With D = P - P- it is exactly
+     D+ = D + M^-1 [ (diag - 2) P - 2 pt K D + d ],   P+ = P + D+,
+   so damping and gyration enter as a small correction scaled by D.  In the
+   direct form, float rounding of M^-1's coefficients (pi dt gamma at the low
+   kinetic damping is a few ulp of 1) is a fixed error next to 1 and can
+   anti-damp resonant points (mixed-precision growth); here it is a relative
+   error on the small term.  The arithmetic stays in T: double arithmetic
+   fixed the growth too but doubled the mixed step time (FP64 is slow on the
+   RTX Ada parts).  M^-1 is the closed form split along and across q. */
+template <typename T>
+__device__ T gyro_link_drive_t(const T *field, const T *sn, T si, ptrdiff_t i,
+                               ptrdiff_t primary_stride, ptrdiff_t cross_stride) {
+  if (!sn) return T(0);
+  const ptrdiff_t a = i - cross_stride, b = i + primary_stride,
+                  c = i + primary_stride - cross_stride;
+  return T(0.25) * (sqrt(si * sn[i]) * field[i] + sqrt(si * sn[a]) * field[a] +
+                    sqrt(si * sn[b]) * field[b] + sqrt(si * sn[c]) * field[c]);
+}
+
 template <typename T>
 __global__ void gyrotropic_field_update_kernel(gyrotropic_field_update_launch update,
                                                size_t points) {
+  using A = T;
   const size_t linear = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (linear >= points) return;
   const ptrdiff_t i = region_index(update.region, linear);
@@ -215,43 +234,54 @@ __global__ void gyrotropic_field_update_kernel(gyrotropic_field_update_launch up
   const T *w0 = static_cast<const T *>(update.w[0]);
   const T *w1 = static_cast<const T *>(update.w[1]);
   const T *w2 = static_cast<const T *>(update.w[2]);
-  const T q0 = static_cast<const T *>(update.coef[0])[i];
-  const T q1 = static_cast<const T *>(update.coef[1])[i];
-  const T q2 = static_cast<const T *>(update.coef[2])[i];
-  const T ga = static_cast<const T *>(update.coef[3])[i];
-  const T gb = static_cast<const T *>(update.coef[4])[i];
-  const T pt = T(update.pt);
-  const T diag = T(update.diagonal);
-  const T q2sum = q0 * q0 + q1 * q1 + q2 * q2;
-  const T P0 = p0[i], P1 = p1[i], P2 = p2[i];
-  const T Q0 = pp0[i], Q1 = pp1[i], Q2 = pp2[i];
+  const A si = A(static_cast<const T *>(update.sigma)[i]);
+  const A q0 = A(static_cast<const T *>(update.coef[0])[i]);
+  const A q1 = A(static_cast<const T *>(update.coef[1])[i]);
+  const A q2 = A(static_cast<const T *>(update.coef[2])[i]);
+  const A ga = A(static_cast<const T *>(update.coef[3])[i]);
+  const A gb = A(static_cast<const T *>(update.coef[4])[i]);
+  const A pt = A(update.pt);
+  const A diag_m2 = A(update.diagonal - 2.0);  // exact 0 for Drude
+  const A q2sum = q0 * q0 + q1 * q1 + q2 * q2;
+  const A P0 = A(p0[i]), P1 = A(p1[i]), P2 = A(p2[i]);
+  const A D0 = P0 - A(pp0[i]), D1 = P1 - A(pp1[i]), D2 = P2 - A(pp2[i]);
 
-  // Gamma P- = gamma_perp P- + (gamma_par - gamma_perp) q (q.P-) / |q|^2
-  const T qdotQ = q0 * Q0 + q1 * Q1 + q2 * Q2;
-  const T dg = q2sum > T(0) ? (gb - ga) * qdotQ / q2sum : T(0);
-  const T G0 = ga * Q0 + dg * q0;
-  const T G1 = ga * Q1 + dg * q1;
-  const T G2 = ga * Q2 + dg * q2;
+  // K D = Gamma D - D x q,  Gamma D = gamma_perp D + (gamma_par - gamma_perp) q (q.D) / |q|^2
+  const A qdotD = q0 * D0 + q1 * D1 + q2 * D2;
+  const A dg = q2sum > A(0) ? (gb - ga) * qdotD / q2sum : A(0);
+  const A K0 = ga * D0 + dg * q0 - (D1 * q2 - D2 * q1);
+  const A K1 = ga * D1 + dg * q1 - (D2 * q0 - D0 * q2);
+  const A K2 = ga * D2 + dg * q2 - (D0 * q1 - D1 * q0);
 
-  const T sw = T(update.omega0dtsqr) * static_cast<const T *>(update.sigma)[i];
-  const T r0 = diag * P0 - Q0 + pt * G0 - pt * (Q1 * q2 - Q2 * q1) + sw * w0[i];
-  const T r1 = diag * P1 - Q1 + pt * G1 - pt * (Q2 * q0 - Q0 * q2) +
-               (w1 ? sw * T(centered_value(w1, i, update.primary_stride, update.cross_stride1))
-                   : T(0));
-  const T r2 = diag * P2 - Q2 + pt * G2 - pt * (Q0 * q1 - Q1 * q0) +
-               (w2 ? sw * T(centered_value(w2, i, update.primary_stride, update.cross_stride2))
-                   : T(0));
+  const A omega0dtsqr = A(update.omega0dtsqr);
+  const T *sn1 = static_cast<const T *>(update.link_sigma[0]);
+  const T *sn2 = static_cast<const T *>(update.link_sigma[1]);
+  const A d0 = omega0dtsqr * si * A(w0[i]);
+  const A d1 = w1 ? omega0dtsqr * gyro_link_drive_t<T>(w1, sn1, si, i, update.primary_stride,
+                                                       update.cross_stride1)
+                  : A(0);
+  const A d2 = w2 ? omega0dtsqr * gyro_link_drive_t<T>(w2, sn2, si, i, update.primary_stride,
+                                                       update.cross_stride2)
+                  : A(0);
+  const A two_pt = A(2) * pt;
+  const A r0 = diag_m2 * P0 - two_pt * K0 + d0;
+  const A r1 = diag_m2 * P1 - two_pt * K1 + d1;
+  const A r2 = diag_m2 * P2 - two_pt * K2 + d2;
 
-  const T sp = T(1) + pt * ga, sa = T(1) + pt * gb;
-  const T inv_den = T(1) / (sp * sp + pt * pt * q2sum);
-  const T qdotr = q0 * r0 + q1 * r1 + q2 * r2;
-  const T par = q2sum > T(0) ? (T(1) / sa - sp * inv_den) * qdotr / q2sum : T(0);
-  pp0[i] = P0;
-  pp1[i] = P1;
-  pp2[i] = P2;
-  p0[i] = inv_den * (sp * r0 + pt * (r1 * q2 - r2 * q1)) + par * q0;
-  p1[i] = inv_den * (sp * r1 + pt * (r2 * q0 - r0 * q2)) + par * q1;
-  p2[i] = inv_den * (sp * r2 + pt * (r0 * q1 - r1 * q0)) + par * q2;
+  // y = M^-1 r
+  const A sp = A(1) + pt * ga, sa = A(1) + pt * gb;
+  const A inv_den = A(1) / (sp * sp + pt * pt * q2sum);
+  const A qdotr = q0 * r0 + q1 * r1 + q2 * r2;
+  const A par = q2sum > A(0) ? (A(1) / sa - sp * inv_den) * qdotr / q2sum : A(0);
+  const A y0 = inv_den * (sp * r0 + pt * (r1 * q2 - r2 * q1)) + par * q0;
+  const A y1 = inv_den * (sp * r1 + pt * (r2 * q0 - r0 * q2)) + par * q1;
+  const A y2 = inv_den * (sp * r2 + pt * (r0 * q1 - r1 * q0)) + par * q2;
+  pp0[i] = T(P0);
+  pp1[i] = T(P1);
+  pp2[i] = T(P2);
+  p0[i] = T(P0 + (D0 + y0));
+  p1[i] = T(P1 + (D1 + y1));
+  p2[i] = T(P2 + (D2 + y2));
 }
 
 template <typename T>
