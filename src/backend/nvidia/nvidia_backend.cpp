@@ -778,6 +778,10 @@ public:
   int noisy_seed_staged_slot_;
   size_t executable_build_count_;
   size_t source_value_reuse_count_;
+  /* Bumped whenever field, polarization or material values on the device
+     change other than by timestepping: live-tile lists compiled earlier may
+     then skip points that matter, so their executable is rebuilt. */
+  uint64_t live_epoch_ = 0;
 };
 
 struct NvidiaCompiledOperation {
@@ -1312,6 +1316,8 @@ public:
   std::vector<size_t> zero_offsets_host_;
   nvidia::device_buffer zero_entries_;
   nvidia::device_buffer zero_offsets_;
+  nvidia::device_buffer live_tiles_; // concatenated live-tile lists
+  uint64_t live_epoch_ = 0;
 
   void build_zero_batches() {
     for (const NvidiaCompiledOperation &op : operations_) {
@@ -1826,11 +1832,13 @@ NvidiaCompiledDependencyStage compile_dependency_stage(
         throw std::invalid_argument("dependency curl launch is out of range");
       row.curl_interior = curls[compiled_index];
       row.curl_interior.region = flat_region_for(source.interior);
+      row.curl_interior.live = nvidia::live_tile_list();
       shift_profile_for_dependency(row.curl_interior.pml, source.interior);
       shift_profile_for_dependency(row.curl_interior.pml_u, source.interior);
       for (const DependencyBox &box : source.boundary) {
         nvidia::curl_launch launch = curls[compiled_index];
         launch.region = flat_region_for(box);
+        launch.live = nvidia::live_tile_list();
         shift_profile_for_dependency(launch.pml, box);
         shift_profile_for_dependency(launch.pml_u, box);
         row.curl_boundary.push_back(launch);
@@ -1842,10 +1850,12 @@ NvidiaCompiledDependencyStage compile_dependency_stage(
         throw std::invalid_argument("dependency constitutive launch is out of range");
       row.constitutive_interior = constitutives[compiled_index];
       row.constitutive_interior.region = flat_region_for(source.interior);
+      row.constitutive_interior.live = nvidia::live_tile_list();
       shift_profile_for_dependency(row.constitutive_interior.pml, source.interior);
       for (const DependencyBox &box : source.boundary) {
         nvidia::constitutive_launch launch = constitutives[compiled_index];
         launch.region = flat_region_for(box);
+        launch.live = nvidia::live_tile_list();
         shift_profile_for_dependency(launch.pml, box);
         row.constitutive_boundary.push_back(launch);
       }
@@ -8927,6 +8937,7 @@ void NvidiaBackend::initialize(const InitializationPlan &initialization, Backend
     throw std::runtime_error(local_error);
   }
   state.initialized_ = true;
+  ++state.live_epoch_;
   state.material_refresh_pending_ = live_refresh;
   state.device_authoritative_ = false;
 }
@@ -9671,6 +9682,255 @@ bool compile_remote_boundary_artifact(
     return false;
   artifact = std::move(staged);
   return true;
+}
+
+bool live_tiles_requested() {
+  const char *value = std::getenv("MEEP_NVIDIA_LIVE_TILES");
+  return !value || std::string(value) != "0";
+}
+
+/* Give the curl, constitutive and polarization launches of an ordinary
+   executable the list of 32-point tiles that can do anything. Runs after the
+   materials and fields are on the device and before graph capture.
+
+   Curl and constitutive updates skip tiles deep inside perfect metal, where E
+   (hence B, H and D) stays zero over the whole curl stencil; polarization
+   updates skip tiles where sigma, P and P_prev are all zero, where the update
+   returns exactly zero. Everything not provably idle stays live: 3D Cartesian
+   cells only, no material phase-in, no host callbacks; points holding a
+   nonzero field and source points are always live. */
+void compile_live_tiles(const fields &f, const StepPlan &plan,
+                         const std::vector<nvidia::source_point> &source_points,
+                         NvidiaExecutable &executable, NvidiaBackendState &state) {
+  executable.live_epoch_ = state.live_epoch_;
+  if (!live_tiles_requested() || plan.program != StepProgram::ordinary ||
+      !executable.host_segments_.empty() || !executable.material_refreshes_.empty() ||
+      state.material_phase_active)
+    return;
+
+  struct Candidate {
+    nvidia::live_flags_launch launch;
+    nvidia::live_tile_list *list;
+    int chunk; // < 0: polarization, else uses the metal mask of that chunk
+    size_t offset;
+    size_t tiles;
+  };
+  std::vector<Candidate> candidates;
+  const auto element_size = [](nvidia::scalar_precision precision) {
+    return precision == nvidia::scalar_precision::f32 ? sizeof(float) : sizeof(double);
+  };
+
+  for (nvidia::compiled_polarization_update &update : executable.polarization_updates_) {
+    typedef nvidia::compiled_polarization_update::kind_type kind_type;
+    Candidate candidate = {};
+    candidate.chunk = -1;
+    const void **arrays = candidate.launch.arrays;
+    unsigned int &count = candidate.launch.array_count;
+    const auto add_gyrotropic = [&](const auto &u) {
+      arrays[count++] = u.sigma;
+      for (int k = 0; k < 3; ++k) {
+        arrays[count++] = u.p[k];
+        arrays[count++] = u.p_prev[k];
+      }
+      candidate.launch.region = u.region;
+      candidate.launch.element_size = element_size(u.precision);
+    };
+    if (update.kind == kind_type::lorentzian) {
+      nvidia::polarization_update_launch &u = update.lorentzian;
+      arrays[count++] = u.diagonal_sigma;
+      arrays[count++] = u.p;
+      arrays[count++] = u.p_prev;
+      candidate.launch.region = u.region;
+      candidate.launch.element_size = element_size(u.precision);
+      candidate.list = &u.live;
+    }
+    else if (update.kind == kind_type::gyrotropic) {
+      add_gyrotropic(update.gyrotropic);
+      candidate.list = &update.gyrotropic.live;
+    }
+    else if (update.kind == kind_type::gyrotropic_field) {
+      add_gyrotropic(update.gyrotropic_field);
+      candidate.list = &update.gyrotropic_field.live;
+    }
+    else
+      continue;
+    candidates.push_back(candidate);
+  }
+
+  /* Chunks with metal storage on all three E diagonals. */
+  std::map<int, nvidia::metal_mask_launch> masks;
+  std::map<const void *, int> field_chunks;
+  if (f.gv.dim == D3 && plan.bfast_updates.empty() && plan.beta_updates.empty()) {
+    const CpuArrayCatalog &catalog = *f.array_catalog;
+    for (int chunk = 0; chunk < f.num_chunks; ++chunk) {
+      if (!f.chunks[chunk] || !f.chunks[chunk]->is_mine()) continue;
+      const grid_volume &gv = f.chunks[chunk]->gv;
+      nvidia::metal_mask_launch mask = {};
+      size_t points = 1;
+      const direction axes[3] = {X, Y, Z};
+      for (int axis = 0; axis < 3; ++axis) {
+        mask.counts[axis] = size_t(gv.num_direction(axes[axis])) + 1;
+        mask.strides[axis] = gv.stride(axes[axis]);
+        points *= mask.counts[axis];
+      }
+      bool usable = points == size_t(gv.ntot());
+      int offdiagonals = 0;
+      bool first = true;
+      FOR_ELECTRIC_COMPONENTS(c) {
+        if (!usable || !gv.has_field(c)) continue;
+        const direction dc = component_direction(c);
+        for (int k = 0; usable && k < 3; ++k) {
+          const ArrayId id = catalog.find(
+              StorageKey{chunk, int(array_kind::chi1inv), int(c), -1, uint64_t(axes[k])});
+          const bool present =
+              is_valid(id) && !state.plan_.arrays[id.value].classification_elided;
+          if (axes[k] == dc && !present) usable = false; // trivially 1: no metal
+          if (!usable || !present) continue;
+          if (state.plan_.arrays[id.value].elements != points) {
+            usable = false;
+            continue;
+          }
+          const nvidia::scalar_precision precision =
+              scalar_precision_for(state.plan_, id, "live-tile chi1inv");
+          if (first) mask.precision = precision;
+          first = false;
+          usable = usable && precision == mask.precision;
+          const void *address = device_address(state, id, "live-tile chi1inv");
+          if (axes[k] == dc) mask.diagonal[k] = address;
+          else mask.offdiagonal[offdiagonals++] = address;
+        }
+      }
+      if (usable && mask.diagonal[0] && mask.diagonal[1] && mask.diagonal[2])
+        masks[chunk] = mask;
+    }
+    for (size_t i = 0; i < state.plan_.keys.size(); ++i) {
+      const ArraySpec &spec = state.plan_.arrays[i];
+      if (spec.role == array_role::field && !spec.classification_elided &&
+          spec.element_type == ElementType::realnum_value &&
+          masks.count(state.plan_.keys[i].chunk))
+        field_chunks[state.arenas_->resolve(uint32_t(i)).address] = state.plan_.keys[i].chunk;
+    }
+    const auto add_masked = [&](nvidia::live_tile_list &list, const void *target,
+                                const nvidia::flat_region &region) {
+      const auto found = field_chunks.find(target);
+      if (found == field_chunks.end()) return;
+      Candidate candidate = {};
+      candidate.chunk = found->second;
+      candidate.launch.region = region;
+      candidate.launch.array_count = 1;
+      candidate.launch.element_size = 1;
+      candidate.list = &list;
+      candidates.push_back(candidate);
+    };
+    for (nvidia::curl_launch &curl : executable.curl_updates_)
+      if (curl.radial_prefix_index == UINT32_MAX && curl.bfast_update_index == UINT32_MAX)
+        add_masked(curl.live, curl.target, curl.region);
+    for (nvidia::constitutive_launch &constitutive : executable.constitutive_updates_)
+      add_masked(constitutive.live, constitutive.target, constitutive.region);
+  }
+  if (candidates.empty()) return;
+
+  nvidia::device_scope scope(state.device_);
+  size_t total_tiles = 0;
+  for (Candidate &candidate : candidates) {
+    candidate.offset = total_tiles;
+    candidate.tiles = nvidia::live_tile_total(candidate.launch.region);
+    total_tiles = checked_add(total_tiles, candidate.tiles, "sizing NVIDIA live-tile flags");
+  }
+  nvidia::device_buffer flags(total_tiles, state.device_);
+  nvidia::fill_byte_async(flags, 0, 0, total_tiles, *state.transfer_);
+  unsigned char *flag_base = static_cast<unsigned char *>(flags.opaque_handle());
+  for (const Candidate &candidate : candidates)
+    if (candidate.chunk < 0)
+      nvidia::launch_flag_live_tiles(candidate.launch, flag_base + candidate.offset,
+                                      *state.transfer_);
+
+  for (const auto &entry : masks) {
+    const nvidia::metal_mask_launch &mask = entry.second;
+    const size_t points = mask.counts[0] * mask.counts[1] * mask.counts[2];
+    nvidia::device_buffer metal(points, state.device_), live(points, state.device_);
+    unsigned char *live_base = static_cast<unsigned char *>(live.opaque_handle());
+    nvidia::launch_metal_mask(mask, static_cast<unsigned char *>(metal.opaque_handle()),
+                              *state.transfer_);
+    nvidia::launch_metal_live(mask, static_cast<const unsigned char *>(metal.opaque_handle()),
+                              live_base, *state.transfer_);
+    for (size_t i = 0; i < state.plan_.keys.size(); ++i) {
+      const ArraySpec &spec = state.plan_.arrays[i];
+      const array_kind kind = array_kind(state.plan_.keys[i].kind);
+      if (state.plan_.keys[i].chunk != entry.first || spec.classification_elided ||
+          is_valid(spec.alias_of) || spec.elements != points ||
+          !(kind == array_kind::f || kind == array_kind::f_u || kind == array_kind::f_w ||
+            kind == array_kind::f_w_prev || kind == array_kind::f_cond))
+        continue;
+      const ArrayId id = {uint32_t(i)};
+      nvidia::launch_mark_nonzero(device_address(state, id, "live-tile field"), points,
+                                  scalar_precision_for(state.plan_, id, "live-tile field"),
+                                  live_base, *state.transfer_);
+    }
+    std::vector<uint64_t> indices;
+    for (const nvidia::source_batch_launch &batch : executable.source_batches_) {
+      const auto found = field_chunks.find(batch.target_real);
+      if (found == field_chunks.end() || found->second != entry.first) continue;
+      for (size_t k = 0; k < batch.point_count; ++k) {
+        const ptrdiff_t index = source_points[batch.point_offset + k].index;
+        if (index < 0 || size_t(index) >= points)
+          throw std::out_of_range("NVIDIA live-tile source point is out of range");
+        indices.push_back(uint64_t(index));
+      }
+    }
+    nvidia::device_buffer marked;
+    if (!indices.empty()) {
+      marked.allocate(indices.size() * sizeof(uint64_t), state.device_);
+      nvidia::copy_host_to_device_async(marked, 0, indices.data(), marked.size(),
+                                        *state.transfer_);
+      nvidia::launch_mark_points(static_cast<const uint64_t *>(marked.opaque_handle()),
+                                 indices.size(), live_base, *state.transfer_);
+    }
+    for (Candidate &candidate : candidates)
+      if (candidate.chunk == entry.first) {
+        candidate.launch.arrays[0] = live_base;
+        nvidia::launch_flag_live_tiles(candidate.launch, flag_base + candidate.offset,
+                                        *state.transfer_);
+      }
+    state.transfer_->synchronize(); // the mask buffers go out of scope
+  }
+
+  std::vector<unsigned char> host_flags(total_tiles);
+  nvidia::copy_device_to_host_async(host_flags.data(), flags, 0, total_tiles, *state.transfer_);
+  state.transfer_->synchronize();
+  std::vector<uint32_t> ids;
+  std::vector<std::pair<Candidate *, std::pair<size_t, size_t> > > lists;
+  size_t live_total = 0;
+  for (Candidate &candidate : candidates) {
+    const size_t first = ids.size();
+    for (size_t tile = 0; tile < candidate.tiles; ++tile)
+      if (host_flags[candidate.offset + tile]) ids.push_back(uint32_t(tile));
+    const size_t count = ids.size() - first;
+    if (count * 20 > candidate.tiles * 19) { // not worth the indirection
+      ids.resize(first);
+      live_total += candidate.tiles;
+      continue;
+    }
+    live_total += count;
+    while ((ids.size() - first) % nvidia::live_tiles_per_block)
+      ids.push_back(nvidia::live_tile_none);
+    lists.push_back(std::make_pair(&candidate, std::make_pair(first, count)));
+  }
+  if (verbosity > 1)
+    master_printf("NVIDIA live tiles: %zu of %zu in %zu of %zu launches\n", live_total,
+                  total_tiles, lists.size(), candidates.size());
+  if (lists.empty()) return;
+  /* One spare entry keeps the pointer of an all-idle list non-null. */
+  ids.push_back(0);
+  executable.live_tiles_.allocate(ids.size() * sizeof(uint32_t), state.device_);
+  nvidia::copy_host_to_device_async(executable.live_tiles_, 0, ids.data(),
+                                    executable.live_tiles_.size(), *state.transfer_);
+  state.transfer_->synchronize();
+  const uint32_t *base = static_cast<const uint32_t *>(executable.live_tiles_.opaque_handle());
+  for (const auto &entry : lists) {
+    entry.first->list->ids = base + entry.second.first;
+    entry.first->list->count = entry.second.second;
+  }
 }
 
 } // namespace
@@ -11044,6 +11304,7 @@ Executable *NvidiaBackend::compile(const StepPlan &plan, BackendState &raw_state
           source_plan ? source_plan->scalars.size() : 0,
           source_staging_elements, host_segments, host_staging_bytes,
           remote_boundaries, state));
+      compile_live_tiles(f_, plan, source_points, *executable, state);
     }
   }
   catch (const std::exception &error) {
@@ -11223,6 +11484,10 @@ bool NvidiaBackend::executable_structural_identity_current(
       executable.communicator_rank_ != my_rank() ||
       executable.communicator_size_ != count_processors()) {
     why = "NVIDIA executable communicator structural identity is stale";
+    return false;
+  }
+  if (executable.live_epoch_ != state.live_epoch_) {
+    why = "NVIDIA executable live-tile lists are stale";
     return false;
   }
   if (!executable.transport_) return true;
@@ -12615,6 +12880,9 @@ CwSolveResult NvidiaBackend::solve_cw(const CwSolveRequest &request, const StepP
     }
     state.transfer_->synchronize();
   }
+  /* The solver ran without live-tile lists and may have left values in
+     points the ordinary executable skips. */
+  ++state.live_epoch_;
   state.device_authoritative_ = true;
   const nvidia::testing::transfer_accounting transfer_end =
       nvidia::testing::current_transfer_accounting();
@@ -14663,6 +14931,7 @@ void NvidiaBackend::write(ArrayRef ref, const void *host_buffer, size_t bytes) {
     throw std::logic_error("NVIDIA transfer stream failed; recreate backend state");
   const AccessRange access = checked_access(state.plan_, ref, host_buffer, bytes);
   if (!bytes) return;
+  if (access.spec->role != array_role::dft) ++state.live_epoch_;
   state.ensure_staging(access.storage_bytes);
   host_to_storage(state.staging_.data(), host_buffer, *access.spec, ref.elements);
   try {

@@ -93,6 +93,16 @@ __device__ ptrdiff_t region_index(const flat_region &region, size_t linear) {
          ptrdiff_t(i1) * region.strides[1] + ptrdiff_t(i2) * region.strides[2];
 }
 
+/* Linear point index of this thread, through the live-tile list if any. Padding
+   entries give an index past the end of any region. */
+__device__ __forceinline__ size_t live_linear(const live_tile_list &live) {
+  if (!live.ids) return size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const uint32_t tile = live.ids[size_t(blockIdx.x) * live_tiles_per_block +
+                                 threadIdx.x / live_tile_points];
+  if (tile == live_tile_none) return SIZE_MAX;
+  return size_t(tile) * live_tile_points + threadIdx.x % live_tile_points;
+}
+
 template <typename T>
 __device__ T offdiagonal_value(const T *coefficient, const T *field, ptrdiff_t i,
                                ptrdiff_t primary_stride, ptrdiff_t cross_stride) {
@@ -104,7 +114,7 @@ __device__ T offdiagonal_value(const T *coefficient, const T *field, ptrdiff_t i
 
 template <typename T, unsigned int Offdiagonals, bool Drude>
 __global__ void polarization_update_kernel(polarization_update_launch update, size_t points) {
-  const size_t linear = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t linear = live_linear(update.live);
   if (linear >= points) return;
   const ptrdiff_t i = region_index(update.region, linear);
   T *p = static_cast<T *>(update.p);
@@ -139,7 +149,7 @@ __device__ double centered_value(const T *field, ptrdiff_t i, ptrdiff_t primary_
 
 template <typename T, gyrotropic_kernel_model Model>
 __global__ void gyrotropic_update_kernel(gyrotropic_update_launch update, size_t points) {
-  const size_t linear = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t linear = live_linear(update.live);
   if (linear >= points) return;
   const ptrdiff_t i = region_index(update.region, linear);
   T *p0 = static_cast<T *>(update.p[0]);
@@ -222,7 +232,7 @@ template <typename T>
 __global__ void gyrotropic_field_update_kernel(gyrotropic_field_update_launch update,
                                                size_t points) {
   using A = T;
-  const size_t linear = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t linear = live_linear(update.live);
   if (linear >= points) return;
   const ptrdiff_t i = region_index(update.region, linear);
   T *p0 = static_cast<T *>(update.p[0]);
@@ -322,11 +332,21 @@ void launch_geometry(size_t points, unsigned int &blocks, unsigned int &threads)
   blocks = static_cast<unsigned int>(block_count);
 }
 
+/* False when the live list is empty and there is nothing to launch. */
+bool apply_live_tiles(const live_tile_list &live, unsigned int &blocks) {
+  if (!live.ids) return true;
+  const size_t live_blocks = (live.count + live_tiles_per_block - 1) / live_tiles_per_block;
+  if (live_blocks > blocks) throw std::invalid_argument("NVIDIA live-tile list is too long");
+  blocks = static_cast<unsigned int>(live_blocks);
+  return blocks != 0;
+}
+
 template <typename T, unsigned int Offdiagonals, bool Drude>
 void launch_update_t(const polarization_update_launch &update, const stream &execution_stream) {
   const size_t points = checked_points(update.region);
   unsigned int blocks = 0, threads = 0;
   launch_geometry(points, blocks, threads);
+  if (!apply_live_tiles(update.live, blocks)) return;
   polarization_update_kernel<T, Offdiagonals, Drude>
       <<<blocks, threads, 0, static_cast<cudaStream_t>(execution_stream.opaque_handle())>>>(
           update, points);
@@ -349,6 +369,7 @@ void launch_gyrotropic_t(const gyrotropic_update_launch &update,
   const size_t points = checked_points(update.region);
   unsigned int blocks = 0, threads = 0;
   launch_geometry(points, blocks, threads);
+  if (!apply_live_tiles(update.live, blocks)) return;
   gyrotropic_update_kernel<T, Model>
       <<<blocks, threads, 0, static_cast<cudaStream_t>(execution_stream.opaque_handle())>>>(
           update, points);
@@ -361,6 +382,7 @@ void launch_gyrotropic_field_t(const gyrotropic_field_update_launch &update,
   const size_t points = checked_points(update.region);
   unsigned int blocks = 0, threads = 0;
   launch_geometry(points, blocks, threads);
+  if (!apply_live_tiles(update.live, blocks)) return;
   gyrotropic_field_update_kernel<T>
       <<<blocks, threads, 0, static_cast<cudaStream_t>(execution_stream.opaque_handle())>>>(
           update, points);
