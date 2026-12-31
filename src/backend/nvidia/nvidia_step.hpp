@@ -28,6 +28,20 @@ struct flat_region {
   ptrdiff_t strides[3];
 };
 
+/* The tiles of a launch that hold at least one live point (see live-tile
+   compaction below). A tile is `live_tile_points` consecutive points of the
+   region's linear order: one warp, and one 128-byte line of floats when the
+   fastest axis is contiguous. ids == NULL runs the whole region; otherwise each
+   block runs the next live_tiles_per_block listed tiles (count == 0: nothing to
+   do). The list is padded to whole blocks with live_tile_none. */
+struct live_tile_list {
+  const uint32_t *ids;
+  size_t count;
+};
+
+enum : unsigned int { live_tile_points = 32, live_tiles_per_block = 8 };
+enum : uint32_t { live_tile_none = UINT32_MAX };
+
 struct pml_profile_launch {
   const void *sigma;
   const void *kappa;
@@ -54,6 +68,7 @@ struct curl_launch {
   scalar_precision precision;
   uint32_t radial_prefix_index;
   uint32_t bfast_update_index;
+  live_tile_list live;
 };
 
 struct beta_launch {
@@ -89,6 +104,7 @@ struct constitutive_launch {
   size_t previous_w_elements;
   pml_profile_launch pml;
   scalar_precision precision;
+  live_tile_list live;
 };
 
 struct zero_launch {
@@ -182,6 +198,50 @@ struct finite_check_batch_launch {
   uint64_t ordinal_base;
   scalar_precision precision;
 };
+
+/* Live-tile compaction. A step kernel whose result is known to be zero (or to
+   stay zero) at every point of a tile need not visit that tile.
+   These helpers run once per executable:
+
+   - launch_metal_mask marks the points of a 3D chunk where every E chi1inv
+     row is that of a perfect metal (0 < |diagonal| < 1e-15, off-diagonals
+     below 1e-15 or absent; mp.metal is stored as -1e-20).
+   - launch_metal_live clears `live` where the whole 3x3x3 neighbourhood is
+     metal and lies inside the points every component owns, else sets it. There
+     E = chi1inv D vanishes over the complete curl stencil, so B, H and D keep
+     their initial zero (up to the 1e-20 leak the full update would compute).
+   - launch_mark_nonzero sets live where `values` is nonzero;
+     launch_mark_points sets it at listed indices (source points).
+   - launch_flag_live_tiles writes flags[t] = 1 for each tile t of `region`
+     where any of `arrays` has a nonzero entry. */
+enum : unsigned int { live_max_arrays = 7 };
+
+struct metal_mask_launch {
+  size_t counts[3]; // array extents (owned cells + 1), slowest axis first
+  ptrdiff_t strides[3];
+  const void *diagonal[3];
+  const void *offdiagonal[6];
+  scalar_precision precision;
+};
+
+struct live_flags_launch {
+  flat_region region;
+  const void *arrays[live_max_arrays];
+  unsigned int array_count;
+  size_t element_size; // 1 (mask), 4 or 8
+};
+
+void launch_metal_mask(const metal_mask_launch &launch, unsigned char *metal,
+                       const stream &stream);
+void launch_metal_live(const metal_mask_launch &launch, const unsigned char *metal,
+                       unsigned char *live, const stream &stream);
+void launch_mark_nonzero(const void *values, size_t elements, scalar_precision precision,
+                         unsigned char *live, const stream &stream);
+void launch_mark_points(const uint64_t *indices, size_t count, unsigned char *live,
+                        const stream &stream);
+size_t live_tile_total(const flat_region &region);
+void launch_flag_live_tiles(const live_flags_launch &launch, unsigned char *flags,
+                             const stream &stream);
 
 /* All launches are asynchronous on `stream`. Invalid geometry or a CUDA launch
    failure throws before returning. */

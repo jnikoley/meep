@@ -29,6 +29,7 @@ struct polarization_update_launch {
   unsigned int offdiagonals;
   bool drude;
   scalar_precision precision;
+  live_tile_list live;
 };
 
 enum class gyrotropic_kernel_model : unsigned int { lorentzian, drude, saturated };
@@ -54,6 +55,7 @@ struct gyrotropic_update_launch {
   double inverse[3][3];
   gyrotropic_kernel_model model;
   scalar_precision precision;
+  live_tile_list live;
 };
 
 /* gyrotropic_field_susceptibility (Drude or Lorentzian): the gyrotropic
@@ -76,6 +78,7 @@ struct gyrotropic_field_update_launch {
   double diagonal;    // 2 (Drude) or 2 - omega0dtsqr (Lorentzian)
   double pt;          // pi dt
   scalar_precision precision;
+  live_tile_list live;
 };
 
 struct noisy_seed_block {

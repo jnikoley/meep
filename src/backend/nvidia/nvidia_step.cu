@@ -38,6 +38,16 @@ size_t checked_points(const flat_region &region) {
   return points;
 }
 
+/* Linear point index of this thread, through the live-tile list if any. Padding
+   entries give an index past the end of any region. */
+__device__ __forceinline__ size_t live_linear(const live_tile_list &live) {
+  if (!live.ids) return size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const uint32_t tile = live.ids[size_t(blockIdx.x) * live_tiles_per_block +
+                                 threadIdx.x / live_tile_points];
+  if (tile == live_tile_none) return SIZE_MAX;
+  return size_t(tile) * live_tile_points + threadIdx.x % live_tile_points;
+}
+
 __device__ void region_coordinates(const flat_region &region, size_t linear, size_t &i0, size_t &i1,
                                    size_t &i2) {
   i2 = linear % region.counts[2];
@@ -130,7 +140,7 @@ __device__ __forceinline__ void curl_update_ordered(const curl_launch &update, s
 
 template <typename T, bool MainPml, bool AuxiliaryPml, bool Conductivity>
 __global__ void curl_kernel(curl_launch update, size_t points) {
-  const size_t linear = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t linear = live_linear(update.live);
   if (linear >= points) return;
   size_t i0, i1, i2;
   region_coordinates(update.region, linear, i0, i1, i2);
@@ -300,7 +310,7 @@ __device__ T nonlinear_factor(const constitutive_launch &update, ptrdiff_t i) {
 
 template <typename T, bool Pml, unsigned int Offdiagonals, bool Nonlinear>
 __global__ void constitutive_kernel(constitutive_launch update, size_t points) {
-  const size_t linear = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t linear = live_linear(update.live);
   if (linear >= points) return;
   size_t i0, i1, i2;
   region_coordinates(update.region, linear, i0, i1, i2);
@@ -459,6 +469,78 @@ __global__ void halo_scatter_kernel(const halo_scatter_entry *entries, size_t fi
       phase_real * input_imag + phase_imag * input_real;
 }
 
+template <typename T>
+__global__ void metal_mask_kernel(metal_mask_launch launch, size_t points,
+                                  unsigned char *metal) {
+  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= points) return;
+  const T tiny = T(1e-15);
+  bool all = true;
+  for (int k = 0; k < 3; ++k) {
+    const T v = fabs(static_cast<const T *>(launch.diagonal[k])[i]);
+    all = all && v > T(0) && v < tiny;
+  }
+  for (int k = 0; k < 6; ++k)
+    if (launch.offdiagonal[k])
+      all = all && fabs(static_cast<const T *>(launch.offdiagonal[k])[i]) < tiny;
+  metal[i] = all ? 1 : 0;
+}
+
+/* Every component owns the array coordinates 1 .. n-1 of a direction with n
+   cells (extent n + 1); its neighbourhood must stay inside them because the
+   material of a not-owned point can differ from that of the point its halo
+   value comes from (periodic or symmetry boundaries). */
+__global__ void metal_live_kernel(metal_mask_launch launch, size_t points,
+                                  const unsigned char *metal, unsigned char *live) {
+  size_t rest = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (rest >= points) return;
+  ptrdiff_t coordinate[3];
+  for (int axis = 2; axis >= 0; --axis) {
+    coordinate[axis] = ptrdiff_t(rest % launch.counts[axis]);
+    rest /= launch.counts[axis];
+  }
+  ptrdiff_t i = 0;
+  bool interior = true;
+  for (int axis = 0; axis < 3; ++axis) {
+    i += coordinate[axis] * launch.strides[axis];
+    interior = interior && coordinate[axis] >= 2 &&
+               coordinate[axis] + 3 <= ptrdiff_t(launch.counts[axis]);
+  }
+  bool dead = interior;
+  for (int a = -1; dead && a <= 1; ++a)
+    for (int b = -1; dead && b <= 1; ++b)
+      for (int c = -1; dead && c <= 1; ++c)
+        dead = metal[i + a * launch.strides[0] + b * launch.strides[1] +
+                     c * launch.strides[2]] != 0;
+  live[i] = dead ? 0 : 1;
+}
+
+template <typename T>
+__global__ void mark_nonzero_kernel(const T *values, size_t elements, unsigned char *live) {
+  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < elements && !(values[i] == T(0))) live[i] = 1;
+}
+
+__global__ void mark_points_kernel(const uint64_t *indices, size_t count, unsigned char *live) {
+  const size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k < count) live[indices[k]] = 1;
+}
+
+template <typename T>
+__global__ void live_flags_kernel(live_flags_launch launch, size_t points,
+                                  unsigned char *flags) {
+  const size_t linear = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (linear >= points) return;
+  size_t i0, i1, i2;
+  region_coordinates(launch.region, linear, i0, i1, i2);
+  const ptrdiff_t i = region_index(launch.region, i0, i1, i2);
+  for (unsigned int k = 0; k < launch.array_count; ++k)
+    if (!(static_cast<const T *>(launch.arrays[k])[i] == T(0))) {
+      flags[linear / live_tile_points] = 1; // racing writers all store 1
+      return;
+    }
+}
+
 void launch_geometry(const flat_region &region, unsigned int &blocks, unsigned int &threads) {
   const size_t points = checked_points(region);
   threads = 256;
@@ -468,11 +550,21 @@ void launch_geometry(const flat_region &region, unsigned int &blocks, unsigned i
   blocks = static_cast<unsigned int>(block_count);
 }
 
+/* False when the live list is empty and there is nothing to launch. */
+bool apply_live_tiles(const live_tile_list &live, unsigned int &blocks) {
+  if (!live.ids) return true;
+  const size_t live_blocks = (live.count + live_tiles_per_block - 1) / live_tiles_per_block;
+  if (live_blocks > blocks) throw std::invalid_argument("NVIDIA live-tile list is too long");
+  blocks = static_cast<unsigned int>(live_blocks);
+  return blocks != 0;
+}
+
 template <typename T, bool MainPml, bool AuxiliaryPml, bool Conductivity>
 void launch_curl_t(const curl_launch &update, const stream &execution_stream) {
   const size_t points = checked_points(update.region);
   unsigned int blocks = 0, threads = 0;
   launch_geometry(update.region, blocks, threads);
+  if (!apply_live_tiles(update.live, blocks)) return;
   curl_kernel<T, MainPml, AuxiliaryPml, Conductivity>
       <<<blocks, threads, 0, static_cast<cudaStream_t>(execution_stream.opaque_handle())>>>(
           update, points);
@@ -495,6 +587,7 @@ void launch_constitutive_t(const constitutive_launch &update, const stream &exec
   const size_t points = checked_points(update.region);
   unsigned int blocks = 0, threads = 0;
   launch_geometry(update.region, blocks, threads);
+  if (!apply_live_tiles(update.live, blocks)) return;
   constitutive_kernel<T, Pml, Offdiagonals, Nonlinear>
       <<<blocks, threads, 0, static_cast<cudaStream_t>(execution_stream.opaque_handle())>>>(
           update, points);
@@ -556,6 +649,83 @@ void launch_finite_check_t(const finite_check_launch &launch, void *device_first
 }
 
 } // namespace
+
+void launch_metal_mask(const metal_mask_launch &launch, unsigned char *metal,
+                       const stream &execution_stream) {
+  const size_t points = launch.counts[0] * launch.counts[1] * launch.counts[2];
+  unsigned int blocks = 0, threads = 0;
+  linear_launch_geometry(points, blocks, threads);
+  const cudaStream_t cuda_stream = static_cast<cudaStream_t>(execution_stream.opaque_handle());
+  if (launch.precision == scalar_precision::f32)
+    metal_mask_kernel<float><<<blocks, threads, 0, cuda_stream>>>(launch, points, metal);
+  else
+    metal_mask_kernel<double><<<blocks, threads, 0, cuda_stream>>>(launch, points, metal);
+  check_cuda(cudaPeekAtLastError(), "launch NVIDIA metal mask");
+}
+
+void launch_metal_live(const metal_mask_launch &launch, const unsigned char *metal,
+                       unsigned char *live, const stream &execution_stream) {
+  const size_t points = launch.counts[0] * launch.counts[1] * launch.counts[2];
+  unsigned int blocks = 0, threads = 0;
+  linear_launch_geometry(points, blocks, threads);
+  metal_live_kernel<<<blocks, threads, 0,
+                      static_cast<cudaStream_t>(execution_stream.opaque_handle())>>>(
+      launch, points, metal, live);
+  check_cuda(cudaPeekAtLastError(), "launch NVIDIA metal live mask");
+}
+
+void launch_mark_nonzero(const void *values, size_t elements, scalar_precision precision,
+                         unsigned char *live, const stream &execution_stream) {
+  unsigned int blocks = 0, threads = 0;
+  linear_launch_geometry(elements, blocks, threads);
+  const cudaStream_t cuda_stream = static_cast<cudaStream_t>(execution_stream.opaque_handle());
+  if (precision == scalar_precision::f32)
+    mark_nonzero_kernel<float><<<blocks, threads, 0, cuda_stream>>>(
+        static_cast<const float *>(values), elements, live);
+  else
+    mark_nonzero_kernel<double><<<blocks, threads, 0, cuda_stream>>>(
+        static_cast<const double *>(values), elements, live);
+  check_cuda(cudaPeekAtLastError(), "launch NVIDIA nonzero mask");
+}
+
+void launch_mark_points(const uint64_t *indices, size_t count, unsigned char *live,
+                        const stream &execution_stream) {
+  unsigned int blocks = 0, threads = 0;
+  linear_launch_geometry(count, blocks, threads);
+  mark_points_kernel<<<blocks, threads, 0,
+                       static_cast<cudaStream_t>(execution_stream.opaque_handle())>>>(
+      indices, count, live);
+  check_cuda(cudaPeekAtLastError(), "launch NVIDIA source-point mask");
+}
+
+size_t live_tile_total(const flat_region &region) {
+  return (checked_points(region) + live_tile_points - 1) / live_tile_points;
+}
+
+void launch_flag_live_tiles(const live_flags_launch &launch, unsigned char *flags,
+                             const stream &execution_stream) {
+  if (!launch.array_count || launch.array_count > live_max_arrays)
+    throw std::invalid_argument("NVIDIA live-tile flags have an invalid operand count");
+  const size_t points = checked_points(launch.region);
+  unsigned int blocks = 0, threads = 0;
+  launch_geometry(launch.region, blocks, threads);
+  if (threads != live_tile_points * live_tiles_per_block)
+    throw std::logic_error("NVIDIA live-tile size disagrees with the launch geometry");
+  const cudaStream_t cuda_stream = static_cast<cudaStream_t>(execution_stream.opaque_handle());
+  switch (launch.element_size) {
+    case 1:
+      live_flags_kernel<unsigned char><<<blocks, threads, 0, cuda_stream>>>(launch, points, flags);
+      break;
+    case sizeof(float):
+      live_flags_kernel<float><<<blocks, threads, 0, cuda_stream>>>(launch, points, flags);
+      break;
+    case sizeof(double):
+      live_flags_kernel<double><<<blocks, threads, 0, cuda_stream>>>(launch, points, flags);
+      break;
+    default: throw std::invalid_argument("NVIDIA live-tile flags have an invalid element size");
+  }
+  check_cuda(cudaPeekAtLastError(), "launch NVIDIA live-tile flags");
+}
 
 void launch_curl(const curl_launch &update, const stream &execution_stream) {
   if (!update.target || (!update.plus_source && !update.minus_source))
