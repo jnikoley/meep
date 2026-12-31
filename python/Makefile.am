@@ -32,6 +32,7 @@ endif
 if HAVE_NVIDIA_BACKEND
   NVIDIA_PYTEST = $(TEST_DIR)/test_nvidia_callbacks.py \
     $(TEST_DIR)/test_nvidia_gyrotropic.py \
+    $(TEST_DIR)/test_nvidia_live_tiles.py \
     $(TEST_DIR)/test_nvidia_bfast.py \
     $(TEST_DIR)/test_nvidia_cylindrical.py
 else
